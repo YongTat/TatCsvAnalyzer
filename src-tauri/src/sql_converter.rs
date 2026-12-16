@@ -62,11 +62,20 @@ fn table_factor_name_and_alias(
 ) -> (String, String) {
     match factor {
         TableFactor::Table { name, alias, .. } => {
-            let table_name = name
-                .0
-                .last()
-                .map(|ident| ident.value.clone())
-                .unwrap_or_else(|| "table".to_string());
+            let table_name = if name.0.len() >= 2
+                && name
+                    .0
+                    .last()
+                    .map(|i| i.value.eq_ignore_ascii_case("csv"))
+                    .unwrap_or(false)
+            {
+                name.0[name.0.len() - 2].value.clone()
+            } else {
+                name.0
+                    .last()
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_else(|| "table".to_string())
+            };
             let alias_name = alias
                 .as_ref()
                 .map(|a| a.name.value.clone())
@@ -461,6 +470,61 @@ pub fn save_generated_rule_impl(
     }
 
     let dir = resolve_config_dir(config_dir)?;
+
+    // Ensure any referenced file_set / slot exists in file_sets.json so config reload succeeds immediately.
+    let file_sets_path = dir.join("file_sets.json");
+    if file_sets_path.exists() {
+        let raw_fs = fs::read_to_string(&file_sets_path)
+            .map_err(|e| format!("Failed reading {}: {}", file_sets_path.display(), e))?;
+        let mut fs_cfg: crate::config::FileSetsConfig = serde_json::from_str(&raw_fs)
+            .map_err(|e| format!("Invalid JSON in {}: {}", file_sets_path.display(), e))?;
+        let mut fs_changed = false;
+
+        for (endpoint, key_cols) in [
+            (
+                &new_rule.left,
+                new_rule.keys.iter().map(|k| k.left.clone()).collect::<Vec<_>>(),
+            ),
+            (
+                &new_rule.right,
+                new_rule.keys.iter().map(|k| k.right.clone()).collect::<Vec<_>>(),
+            ),
+        ] {
+            if let (Some(fs_name), Some(slot_name)) = (&endpoint.file_set, &endpoint.slot) {
+                let fs_trimmed = fs_name.trim();
+                let slot_trimmed = slot_name.trim();
+                if !fs_trimmed.is_empty() && !slot_trimmed.is_empty() {
+                    let fs_entry = fs_cfg
+                        .file_sets
+                        .entry(fs_trimmed.to_string())
+                        .or_insert_with(|| {
+                            fs_changed = true;
+                            crate::config::FileSetSpec {
+                                description: format!("Auto-created file set '{}'", fs_trimmed),
+                                slots: std::collections::BTreeMap::new(),
+                            }
+                        });
+                    if !fs_entry.slots.contains_key(slot_trimmed) {
+                        fs_entry.slots.insert(
+                            slot_trimmed.to_string(),
+                            crate::config::SlotSpec {
+                                required_columns: key_cols,
+                            },
+                        );
+                        fs_changed = true;
+                    }
+                }
+            }
+        }
+
+        if fs_changed {
+            let serialized_fs = serde_json::to_string_pretty(&fs_cfg)
+                .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
+            fs::write(&file_sets_path, format!("{serialized_fs}\n"))
+                .map_err(|e| format!("Failed writing {}: {}", file_sets_path.display(), e))?;
+        }
+    }
+
     let target_path = dir.join(normalized_target);
 
     if normalized_target == "join_rules.json" {

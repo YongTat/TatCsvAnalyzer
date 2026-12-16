@@ -122,4 +122,11 @@ export interface DraftJoinRule {
   warnings: string[];
 }
 
+export interface FolderCsvEntry {
+  name: string;
+  stem: string;
+  path: string;
+  size_bytes: number;
+}
+
 export type ActiveTab = "precheck" | "runner" | "generator";

@@ -8,6 +8,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  FolderCsvEntry,
   PrecheckReport,
   SessionContext,
   WorkspaceConfigPayload,
@@ -16,12 +17,20 @@ import {
 interface FileSetsAndPrecheckProps {
   workspace: WorkspaceConfigPayload | null;
   session: SessionContext;
+  folderCsvs: FolderCsvEntry[];
   onOpenPrompt: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   workspace,
   session,
+  folderCsvs,
   onOpenPrompt,
 }) => {
   const [reports, setReports] = useState<PrecheckReport[]>([]);
@@ -30,6 +39,9 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
 
   const assignedEntries = Object.entries(session.slot_files).filter(
     ([, path]) => path && path.trim().length > 0
+  );
+  const assignedPathSet = new Set(
+    assignedEntries.map(([, p]) => p.toLowerCase())
   );
 
   const handleRunPrecheck = async () => {
@@ -126,6 +138,48 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             </div>
           )}
         </div>
+
+        {folderCsvs.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            <div className="field-label">
+              All CSV Files in Working Folder ({folderCsvs.length})
+            </div>
+            <div className="chip-list">
+              {folderCsvs.map((f) => {
+                const isAssigned = assignedPathSet.has(f.path.toLowerCase());
+                return (
+                  <div
+                    key={f.path}
+                    className="chip"
+                    title={f.path}
+                    style={
+                      isAssigned
+                        ? {
+                            border: "1px solid rgba(34, 197, 94, 0.45)",
+                            background: "rgba(34, 197, 94, 0.12)",
+                          }
+                        : undefined
+                    }
+                  >
+                    {f.name}{" "}
+                    <span className="muted">({formatBytes(f.size_bytes)})</span>
+                    {isAssigned && (
+                      <span
+                        style={{
+                          marginLeft: 6,
+                          color: "var(--success)",
+                          fontWeight: 600,
+                        }}
+                      >
+                        assigned
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {error && <div className="alert alert-err">{error}</div>}

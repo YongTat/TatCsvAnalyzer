@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   DraftJoinRule,
+  FolderCsvEntry,
   JoinKeySpec,
   JoinRule,
   WorkspaceConfigPayload,
@@ -18,6 +19,7 @@ import {
 
 interface RuleGeneratorProps {
   workspace: WorkspaceConfigPayload | null;
+  folderCsvs: FolderCsvEntry[];
   onConfigReload: () => Promise<void>;
 }
 
@@ -28,6 +30,7 @@ LEFT JOIN item_catalog c
 
 export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   workspace,
+  folderCsvs,
   onConfigReload,
 }) => {
   const fileSetNames = useMemo(
@@ -230,6 +233,35 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
             </button>
           </div>
         </div>
+
+        {folderCsvs.length > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            <div className="field-label">
+              CSV Files in Working Folder ({folderCsvs.length}) — click to copy table name
+            </div>
+            <div className="chip-list">
+              {folderCsvs.map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  className="chip"
+                  style={{
+                    border: "1px solid var(--border)",
+                    color: "var(--text)",
+                    cursor: "pointer",
+                  }}
+                  title={`Click to copy '${f.stem}' (${f.path})`}
+                  onClick={() => {
+                    navigator.clipboard?.writeText(f.stem).catch(() => {});
+                    setStatusMsg(`Copied table name '${f.stem}' to clipboard.`);
+                  }}
+                >
+                  {f.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <textarea
           className="textarea"

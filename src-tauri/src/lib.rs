@@ -3,7 +3,9 @@ pub mod engine;
 pub mod precheck;
 pub mod sql_converter;
 
-use config::{load_workspace_config_from_dir, WorkspaceConfigPayload};
+use config::{
+    list_folder_csvs_impl, load_workspace_config_from_dir, FolderCsvEntry, WorkspaceConfigPayload,
+};
 use engine::{
     cache_csv_to_parquet_impl, execute_join_pipeline_impl, export_result_impl,
     get_result_page_impl, PipelineRunSummary, PreviewPage,
@@ -11,6 +13,13 @@ use engine::{
 use precheck::{run_precheck_impl, PrecheckReport};
 use sql_converter::{generate_rule_from_sql_impl, save_generated_rule_impl, DraftJoinRule};
 use std::collections::HashMap;
+
+#[tauri::command]
+async fn list_folder_csvs(folder_path: String) -> Result<Vec<FolderCsvEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_folder_csvs_impl(&folder_path))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
 
 #[tauri::command]
 async fn load_workspace_config(
@@ -114,6 +123,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            list_folder_csvs,
             load_workspace_config,
             run_precheck,
             cache_csv_to_parquet,

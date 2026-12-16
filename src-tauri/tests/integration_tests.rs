@@ -355,3 +355,42 @@ fn test_sql_generator_oracle_warnings_and_save() {
         save_generated_rule_impl(tmp.path().to_str(), new_rule, "join_rules.json").unwrap_err();
     assert!(dup_err.contains("already exists"));
 }
+
+#[test]
+fn test_list_folder_csvs_and_sql_csv_suffix_auto_slot() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    fs::write(tmp.path().join("equipment_info.csv"), "equipment,area\nEQ1,A\n").unwrap();
+    fs::write(tmp.path().join("equipment_availability.csv"), "equipment,avail\nEQ1,99\n").unwrap();
+    fs::write(tmp.path().join("notes.txt"), "ignore me").unwrap();
+
+    let csvs = tat_csv_analyser_lib::config::list_folder_csvs_impl(tmp.path().to_str().unwrap()).unwrap();
+    assert_eq!(csvs.len(), 2);
+    assert_eq!(csvs[0].name, "equipment_availability.csv");
+    assert_eq!(csvs[0].stem, "equipment_availability");
+    assert_eq!(csvs[1].name, "equipment_info.csv");
+    assert_eq!(csvs[1].stem, "equipment_info");
+
+    // SQL with .csv extension should extract stems cleanly
+    let sql = "SELECT * FROM equipment_info.csv t1 LEFT JOIN equipment_availability.csv t2 ON t1.equipment = t2.equipment";
+    let draft = generate_rule_from_sql_impl(sql, "oracle").unwrap();
+    assert_eq!(draft.left_slot, "equipment_info");
+    assert_eq!(draft.right_slot, "equipment_availability");
+
+    // Saving a rule with brand-new slots should auto-register them in file_sets.json
+    let rule = json!({
+        "name": "check_equipment_avail",
+        "description": "Check all equipment has availability",
+        "left": { "file_set": "Primary", "slot": "equipment_info", "alias": "t1" },
+        "right": { "file_set": "Primary", "slot": "equipment_availability", "alias": "t2" },
+        "keys": [{ "left": "equipment", "right": "equipment", "trim": true, "case_insensitive": false }],
+        "join_type": "left"
+    });
+    save_generated_rule_impl(tmp.path().to_str(), rule, "join_rules.json").unwrap();
+
+    let reloaded = load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    let primary = reloaded.file_sets.file_sets.get("Primary").unwrap();
+    assert!(primary.slots.contains_key("equipment_info"));
+    assert!(primary.slots.contains_key("equipment_availability"));
+}

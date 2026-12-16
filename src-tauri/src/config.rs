@@ -428,3 +428,62 @@ pub fn read_csv_headers(path: &Path) -> Result<Vec<String>, String> {
         .map(|h| h.trim_start_matches('\u{feff}').to_string())
         .collect())
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderCsvEntry {
+    pub name: String,
+    pub stem: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// Lists all `.csv` files inside a user-selected folder (metadata only — never reads CSV contents).
+pub fn list_folder_csvs_impl(folder_path: &str) -> Result<Vec<FolderCsvEntry>, String> {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = Path::new(trimmed);
+    if !dir.is_dir() {
+        return Err(format!("Folder does not exist: {}", trimmed));
+    }
+
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to list folder {}: {}", dir.display(), e))?;
+
+    let mut csvs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_csv = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+        if !is_csv {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        csvs.push(FolderCsvEntry {
+            name,
+            stem,
+            path: path.to_string_lossy().to_string(),
+            size_bytes,
+        });
+    }
+
+    csvs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(csvs)
+}

@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, FileSpreadsheet, ShieldCheck, X } from "lucide-react";
-import { FileSetsConfig, SessionContext } from "../types";
+import { FileSetsConfig, FolderCsvEntry, SessionContext } from "../types";
 
 interface FileSetPromptModalProps {
   isOpen: boolean;
@@ -10,6 +11,12 @@ interface FileSetPromptModalProps {
   initialSession: SessionContext;
   onConfirm: (session: SessionContext) => void;
   onClose: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
@@ -34,7 +41,28 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
   const [slotFiles, setSlotFiles] = useState<Record<string, string>>(
     initialSession.slot_files ?? {}
   );
+  const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = folderPath.trim();
+    if (!trimmed) {
+      setFolderCsvs([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<FolderCsvEntry[]>("list_folder_csvs", { folderPath: trimmed })
+      .then((list) => {
+        if (!cancelled) setFolderCsvs(list);
+      })
+      .catch(() => {
+        if (!cancelled) setFolderCsvs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [folderPath, isOpen]);
 
   if (!isOpen) return null;
 
@@ -44,8 +72,6 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
       ? fileSetsConfig.file_sets[activeSetName]
       : undefined;
 
-  // Also show other file sets' slots in a secondary section so multi-set joins
-  // (e.g. Primary + Reference) can be bound in one prompt flow without guessing filename patterns.
   const otherSetNames = fileSetNames.filter((n) => n !== activeSetName);
 
   const handleBrowseFolder = async () => {
@@ -108,6 +134,70 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
       folder_path: folderPath.trim(),
       slot_files: slotFiles,
     });
+  };
+
+  const renderSlotRow = (
+    fsName: string,
+    slotName: string,
+    requiredColumns: string[],
+    showFsPrefix: boolean
+  ) => {
+    const key = `${fsName}.${slotName}`;
+    const currentPath = slotFiles[key] ?? "";
+    const matchingFolderCsv = folderCsvs.find((c) => c.path === currentPath);
+
+    return (
+      <div key={key} className="slot-row">
+        <div>
+          <div className="mono" style={{ fontWeight: 600 }}>
+            {showFsPrefix ? `${fsName}.${slotName}` : slotName}
+          </div>
+          <div className="muted" style={{ fontSize: 11 }}>
+            Cols: {requiredColumns.join(", ") || "any"}
+          </div>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          {folderCsvs.length > 0 && (
+            <select
+              className="select mono"
+              value={matchingFolderCsv ? matchingFolderCsv.path : ""}
+              onChange={(e) => {
+                if (e.target.value) {
+                  setSlotFiles((prev) => ({ ...prev, [key]: e.target.value }));
+                  setError(null);
+                }
+              }}
+            >
+              <option value="">-- Select from folder CSVs --</option>
+              {folderCsvs.map((f) => (
+                <option key={f.path} value={f.path}>
+                  {f.name} ({formatBytes(f.size_bytes)})
+                </option>
+              ))}
+            </select>
+          )}
+          <input
+            className="input mono"
+            value={currentPath}
+            onChange={(e) =>
+              setSlotFiles((prev) => ({
+                ...prev,
+                [key]: e.target.value,
+              }))
+            }
+            placeholder={`Path to ${slotName}.csv`}
+          />
+        </div>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => handleBrowseSlotFile(fsName, slotName)}
+        >
+          <FileSpreadsheet size={14} />
+          Pick CSV
+        </button>
+      </div>
+    );
   };
 
   return (
@@ -183,45 +273,35 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
           </div>
         </div>
 
+        {folderCsvs.length > 0 && (
+          <div className="report-card" style={{ marginBottom: 14 }}>
+            <div className="field-label">
+              CSV Files in Selected Folder ({folderCsvs.length}) — reference only
+            </div>
+            <div className="chip-list">
+              {folderCsvs.map((f) => (
+                <span key={f.path} className="chip" title={f.path}>
+                  {f.name}{" "}
+                  <span className="muted">({formatBytes(f.size_bytes)})</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {activeSetSpec && (
           <div style={{ marginBottom: 16 }}>
             <label className="field-label">
               Slots in {activeSetName} (assign CSV files explicitly)
             </label>
-            {Object.entries(activeSetSpec.slots).map(([slotName, slotSpec]) => {
-              const key = `${activeSetName}.${slotName}`;
-              return (
-                <div key={key} className="slot-row">
-                  <div>
-                    <div className="mono" style={{ fontWeight: 600 }}>
-                      {slotName}
-                    </div>
-                    <div className="muted" style={{ fontSize: 11 }}>
-                      Cols: {slotSpec.required_columns.join(", ") || "any"}
-                    </div>
-                  </div>
-                  <input
-                    className="input mono"
-                    value={slotFiles[key] ?? ""}
-                    onChange={(e) =>
-                      setSlotFiles((prev) => ({
-                        ...prev,
-                        [key]: e.target.value,
-                      }))
-                    }
-                    placeholder={`Path to ${slotName}.csv`}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => handleBrowseSlotFile(activeSetName, slotName)}
-                  >
-                    <FileSpreadsheet size={14} />
-                    Pick CSV
-                  </button>
-                </div>
-              );
-            })}
+            {Object.entries(activeSetSpec.slots).map(([slotName, slotSpec]) =>
+              renderSlotRow(
+                activeSetName,
+                slotName,
+                slotSpec.required_columns,
+                false
+              )
+            )}
           </div>
         )}
 
@@ -232,40 +312,13 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
             </label>
             {otherSetNames.map((fsName) =>
               Object.entries(fileSetsConfig.file_sets[fsName].slots).map(
-                ([slotName, slotSpec]) => {
-                  const key = `${fsName}.${slotName}`;
-                  return (
-                    <div key={key} className="slot-row">
-                      <div>
-                        <div className="mono" style={{ fontWeight: 600 }}>
-                          {fsName}.{slotName}
-                        </div>
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          Cols: {slotSpec.required_columns.join(", ") || "any"}
-                        </div>
-                      </div>
-                      <input
-                        className="input mono"
-                        value={slotFiles[key] ?? ""}
-                        onChange={(e) =>
-                          setSlotFiles((prev) => ({
-                            ...prev,
-                            [key]: e.target.value,
-                          }))
-                        }
-                        placeholder={`Optional path to ${slotName}.csv`}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => handleBrowseSlotFile(fsName, slotName)}
-                      >
-                        <FileSpreadsheet size={14} />
-                        Pick CSV
-                      </button>
-                    </div>
-                  );
-                }
+                ([slotName, slotSpec]) =>
+                  renderSlotRow(
+                    fsName,
+                    slotName,
+                    slotSpec.required_columns,
+                    true
+                  )
               )
             )}
           </div>

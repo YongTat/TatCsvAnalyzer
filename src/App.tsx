@@ -7,6 +7,7 @@ import { JoinRunner } from "./pages/JoinRunner";
 import { RuleGenerator } from "./pages/RuleGenerator";
 import {
   ActiveTab,
+  FolderCsvEntry,
   SessionContext,
   WorkspaceConfigPayload,
 } from "./types";
@@ -22,6 +23,7 @@ export const App: React.FC = () => {
     folder_path: null,
     slot_files: {},
   });
+  const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
 
   const loadConfig = useCallback(async () => {
@@ -40,6 +42,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     loadConfig();
   }, [loadConfig]);
+
+  useEffect(() => {
+    const folder = session.folder_path?.trim();
+    if (!folder) {
+      setFolderCsvs([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<FolderCsvEntry[]>("list_folder_csvs", { folderPath: folder })
+      .then((list) => {
+        if (!cancelled) setFolderCsvs(list);
+      })
+      .catch(() => {
+        if (!cancelled) setFolderCsvs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.folder_path]);
 
   const isSessionConfigured = Boolean(
     session.active_file_set && session.folder_path
@@ -122,6 +143,7 @@ export const App: React.FC = () => {
           <FileSetsAndPrecheck
             workspace={workspace}
             session={session}
+            folderCsvs={folderCsvs}
             onOpenPrompt={() => setPromptOpen(true)}
           />
         )}
@@ -135,7 +157,11 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === "generator" && (
-          <RuleGenerator workspace={workspace} onConfigReload={loadConfig} />
+          <RuleGenerator
+            workspace={workspace}
+            folderCsvs={folderCsvs}
+            onConfigReload={loadConfig}
+          />
         )}
       </main>
 
