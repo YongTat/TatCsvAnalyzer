@@ -8,9 +8,11 @@ use config::{
     read_csv_headers, upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
 };
 use engine::{
-    cache_csv_to_parquet_impl, execute_join_pipeline_with_folder_impl, export_result_impl,
-    get_result_chart_data_impl, get_result_page_impl, get_result_pivot_data_impl,
-    ChartSeriesPayload, PipelineRunSummary, PivotDataPayload, PreviewPage,
+    cache_csv_to_parquet_impl, check_csv_duplicates_impl, execute_join_pipeline_with_folder_impl,
+    export_result_impl, get_filtered_result_page_impl, get_result_chart_data_impl,
+    get_result_page_impl, get_result_pivot_data_impl, inspect_single_csv_impl, ChartSeriesPayload,
+    DuplicateCheckPayload, PipelineRunSummary, PivotDataPayload, PreviewPage,
+    SingleCsvProfilePayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -284,6 +286,50 @@ async fn export_rules(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn inspect_single_csv(csv_path: String) -> Result<SingleCsvProfilePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_single_csv_impl(&csv_path))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn check_csv_duplicates(
+    result_id: String,
+    key_columns: Vec<String>,
+    trim_and_ci: bool,
+    limit: usize,
+) -> Result<DuplicateCheckPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_csv_duplicates_impl(&result_id, &key_columns, trim_and_ci, limit)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn get_filtered_result_page(
+    result_id: String,
+    filter_column: Option<String>,
+    filter_value: Option<String>,
+    nulls_only: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<PreviewPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_filtered_result_page_impl(
+            &result_id,
+            filter_column.as_deref(),
+            filter_value.as_deref(),
+            nulls_only,
+            offset,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -299,8 +345,11 @@ pub fn run() {
             cache_csv_to_parquet,
             execute_join_pipeline,
             get_result_page,
+            get_filtered_result_page,
             get_result_chart_data,
             get_result_pivot_data,
+            inspect_single_csv,
+            check_csv_duplicates,
             export_result,
             generate_rule_from_sql,
             generate_rule_chain_from_sql,

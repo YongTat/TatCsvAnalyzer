@@ -175,4 +175,42 @@ export interface PivotDataPayload {
   total_series_matched: number;
 }
 
-export type ActiveTab = "precheck" | "runner" | "editor" | "generator";
+export interface ColumnProfile {
+  name: string;
+  dtype: string;
+  null_count: number;
+  blank_count: number;
+  non_empty_count: number;
+  unique_count: number;
+  duplicate_count: number;
+  min_value?: string | null;
+  max_value?: string | null;
+  sample_values: string[];
+}
+
+export interface SingleCsvProfilePayload {
+  result_id: string;
+  file_name: string;
+  file_path: string;
+  row_count: number;
+  column_count: number;
+  duration_ms: number;
+  columns: string[];
+  profiles: ColumnProfile[];
+}
+
+export interface DuplicateKeyGroup {
+  values: string[];
+  count: number;
+}
+
+export interface DuplicateCheckPayload {
+  key_columns: string[];
+  total_rows: number;
+  distinct_keys: number;
+  duplicate_key_groups: number;
+  extra_duplicate_rows: number;
+  top_duplicates: DuplicateKeyGroup[];
+}
+
+export type ActiveTab = "precheck" | "explorer" | "runner" | "editor" | "generator";

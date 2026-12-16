@@ -1,0 +1,897 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Download,
+  FileSearch,
+  Filter,
+  FolderOpen,
+  KeyRound,
+  RefreshCw,
+  Table2,
+  X,
+} from "lucide-react";
+import { ResultPivotView } from "../components/ResultPivotView";
+import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
+import {
+  DuplicateCheckPayload,
+  FolderCsvEntry,
+  PreviewPage,
+  SingleCsvProfilePayload,
+} from "../types";
+
+interface CsvExplorerProps {
+  folderPath: string | null;
+  folderCsvs: FolderCsvEntry[];
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const CsvExplorer: React.FC<CsvExplorerProps> = ({
+  folderPath,
+  folderCsvs,
+}) => {
+  const [selectedPath, setSelectedPath] = useState<string>("");
+  const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(null);
+  const [inspecting, setInspecting] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const [subTab, setSubTab] = useState<"preview" | "pivot" | "profile">(
+    "preview"
+  );
+
+  // Filtered preview state
+  const [page, setPage] = useState<PreviewPage | null>(null);
+  const [pageLoading, setPageLoading] = useState<boolean>(false);
+  const [pageLimit, setPageLimit] = useState<number>(100);
+  const [filterCol, setFilterCol] = useState<string>("");
+  const [filterVal, setFilterVal] = useState<string>("");
+  const [nullsOnly, setNullsOnly] = useState<boolean>(false);
+  const [appliedFilter, setAppliedFilter] = useState<{
+    col: string;
+    val: string;
+    nullsOnly: boolean;
+  }>({ col: "", val: "", nullsOnly: false });
+
+  // Column profile filter state
+  const [profileSearch, setProfileSearch] = useState<string>("");
+  const [issuesOnly, setIssuesOnly] = useState<boolean>(false);
+
+  // Composite key duplicate checker state
+  const [dupKeyCols, setDupKeyCols] = useState<string[]>([]);
+  const [dupTrimCi, setDupTrimCi] = useState<boolean>(true);
+  const [dupLoading, setDupLoading] = useState<boolean>(false);
+  const [dupResult, setDupResult] = useState<DuplicateCheckPayload | null>(
+    null
+  );
+
+  const loadPage = useCallback(
+    async (
+      resultId: string,
+      offset: number,
+      limit: number,
+      flt: { col: string; val: string; nullsOnly: boolean }
+    ) => {
+      setPageLoading(true);
+      try {
+        const nextPage = await invoke<PreviewPage>("get_filtered_result_page", {
+          resultId,
+          filterColumn: flt.col || null,
+          filterValue: flt.val || null,
+          nullsOnly: flt.nullsOnly,
+          offset,
+          limit,
+        });
+        setPage(nextPage);
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setPageLoading(false);
+      }
+    },
+    []
+  );
+
+  const runInspect = useCallback(
+    async (pathToInspect: string) => {
+      const trimmed = pathToInspect.trim();
+      if (!trimmed) return;
+      setInspecting(true);
+      setError(null);
+      setStatusMsg(null);
+      setDupResult(null);
+      setDupKeyCols([]);
+      const emptyFilter = { col: "", val: "", nullsOnly: false };
+      setFilterCol("");
+      setFilterVal("");
+      setNullsOnly(false);
+      setAppliedFilter(emptyFilter);
+
+      try {
+        const res = await invoke<SingleCsvProfilePayload>(
+          "inspect_single_csv",
+          {
+            csvPath: trimmed,
+          }
+        );
+        setProfile(res);
+        setSelectedPath(trimmed);
+        await loadPage(res.result_id, 0, pageLimit, emptyFilter);
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setInspecting(false);
+      }
+    },
+    [loadPage, pageLimit]
+  );
+
+  // Auto-clear selection if working folder changes and previously selected file was inside old folder
+  useEffect(() => {
+    if (!selectedPath && folderCsvs.length > 0) {
+      // Keep unloaded until user picks a CSV (respects pre-read gating)
+    }
+  }, [folderCsvs, selectedPath]);
+
+  const handleBrowseAnyCsv = async () => {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: "Select any CSV file to inspect",
+      filters: [{ name: "CSV Files", extensions: ["csv", "txt"] }],
+    });
+    if (typeof picked === "string" && picked.trim().length > 0) {
+      setSelectedPath(picked);
+      await runInspect(picked);
+    }
+  };
+
+  const handleApplyFilter = async () => {
+    if (!profile) return;
+    const nextFilter = { col: filterCol, val: filterVal, nullsOnly };
+    setAppliedFilter(nextFilter);
+    await loadPage(profile.result_id, 0, pageLimit, nextFilter);
+  };
+
+  const handleClearFilter = async () => {
+    if (!profile) return;
+    const empty = { col: "", val: "", nullsOnly: false };
+    setFilterCol("");
+    setFilterVal("");
+    setNullsOnly(false);
+    setAppliedFilter(empty);
+    await loadPage(profile.result_id, 0, pageLimit, empty);
+  };
+
+  const handleJumpToNulls = async (colName: string) => {
+    if (!profile) return;
+    const nextFilter = { col: colName, val: "", nullsOnly: true };
+    setFilterCol(colName);
+    setFilterVal("");
+    setNullsOnly(true);
+    setAppliedFilter(nextFilter);
+    setSubTab("preview");
+    await loadPage(profile.result_id, 0, pageLimit, nextFilter);
+  };
+
+  const toggleDupKeyCol = (colName: string) => {
+    setDupKeyCols((prev) =>
+      prev.includes(colName)
+        ? prev.filter((c) => c !== colName)
+        : [...prev, colName]
+    );
+  };
+
+  const handleCheckDuplicates = async () => {
+    if (!profile || dupKeyCols.length === 0) return;
+    setDupLoading(true);
+    setError(null);
+    try {
+      const res = await invoke<DuplicateCheckPayload>("check_csv_duplicates", {
+        resultId: profile.result_id,
+        keyColumns: dupKeyCols,
+        trimAndCi: dupTrimCi,
+        limit: 100,
+      });
+      setDupResult(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setDupLoading(false);
+    }
+  };
+
+  const handleExport = async (format: "csv" | "parquet") => {
+    if (!profile) return;
+    const dest = await save({
+      title: `Export ${profile.file_name} as ${format.toUpperCase()}`,
+      defaultPath: `${profile.file_name.replace(/\.csv$/i, "")}.${format}`,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
+    if (!dest) return;
+    try {
+      const savedPath = await invoke<string>("export_result", {
+        resultId: profile.result_id,
+        destinationPath: dest,
+        format,
+      });
+      setStatusMsg(`Exported to ${savedPath}`);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const colsWithIssuesCount = useMemo(() => {
+    if (!profile) return 0;
+    return profile.profiles.filter((p) => p.null_count > 0 || p.blank_count > 0)
+      .length;
+  }, [profile]);
+
+  const filteredProfiles = useMemo(() => {
+    if (!profile) return [];
+    const q = profileSearch.trim().toLowerCase();
+    return profile.profiles.filter((p) => {
+      if (
+        issuesOnly &&
+        p.null_count === 0 &&
+        p.blank_count === 0 &&
+        p.duplicate_count === 0
+      ) {
+        return false;
+      }
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [profile, profileSearch, issuesOnly]);
+
+  const hasActiveFilter = Boolean(
+    appliedFilter.col && (appliedFilter.nullsOnly || appliedFilter.val.trim())
+  );
+
+  return (
+    <div className="stack">
+      {/* Top File Picker Card */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h3 className="card-title row-flex">
+              <FileSearch size={17} color="#38bdf8" />
+              Single-CSV Explorer &amp; Pivot Chart
+            </h3>
+            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+              Inspect, filter, check nulls/duplicates, and build Pivot Charts on
+              any single CSV — no join rule required.
+            </div>
+          </div>
+
+          <div className="row-flex">
+            {profile && (
+              <>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => runInspect(profile.file_path)}
+                  disabled={inspecting}
+                >
+                  <RefreshCw size={14} />
+                  Reload
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleExport("csv")}
+                >
+                  <Download size={14} />
+                  Export CSV
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="row-flex" style={{ gap: 10, alignItems: "flex-end" }}>
+          <div style={{ flex: 1, minWidth: 260 }}>
+            <label className="field-label">
+              Select CSV from Working Folder ({folderCsvs.length})
+            </label>
+            <select
+              className="select"
+              value={
+                folderCsvs.some((f) => f.path === selectedPath)
+                  ? selectedPath
+                  : ""
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val) {
+                  setSelectedPath(val);
+                  runInspect(val);
+                }
+              }}
+              disabled={inspecting || folderCsvs.length === 0}
+            >
+              <option value="">
+                {folderCsvs.length > 0
+                  ? "-- Pick a CSV to inspect --"
+                  : folderPath
+                    ? "No CSV files found in working folder"
+                    : "Select a working folder or click Browse Any CSV"}
+              </option>
+              {folderCsvs.map((f) => (
+                <option key={f.path} value={f.path}>
+                  {f.name} ({formatBytes(f.size_bytes)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            className="btn"
+            onClick={handleBrowseAnyCsv}
+            disabled={inspecting}
+          >
+            <FolderOpen size={15} />
+            Browse Any CSV…
+          </button>
+
+          {selectedPath && (
+            <button
+              className="btn btn-primary"
+              onClick={() => runInspect(selectedPath)}
+              disabled={inspecting}
+            >
+              <FileSearch size={15} />
+              {inspecting ? "Inspecting…" : "Inspect CSV"}
+            </button>
+          )}
+        </div>
+
+        {profile && (
+          <div className="muted mono" style={{ fontSize: 11, marginTop: 8 }}>
+            Loaded: {profile.file_path}
+          </div>
+        )}
+      </div>
+
+      {error && <div className="alert alert-err">{error}</div>}
+      {statusMsg && <div className="alert alert-ok">{statusMsg}</div>}
+
+      {!profile && !inspecting && (
+        <div
+          className="card"
+          style={{ textAlign: "center", padding: "36px 20px" }}
+        >
+          <FileSearch
+            size={32}
+            color="#38bdf8"
+            style={{ marginBottom: 10, opacity: 0.8 }}
+          />
+          <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>
+            Pick any CSV above to start exploring
+          </div>
+          <div className="muted" style={{ fontSize: 13 }}>
+            You can preview &amp; filter rows, build 2D Pivot Charts &amp;
+            Tables, check null/blank counts per column, and verify
+            single/composite key uniqueness without defining a join.
+          </div>
+        </div>
+      )}
+
+      {profile && (
+        <>
+          {/* KPI Strip */}
+          <div className="kpi-grid">
+            <div className="kpi">
+              <div className="kpi-label">Total Rows</div>
+              <div className="kpi-val">
+                {profile.row_count.toLocaleString()}
+              </div>
+            </div>
+            <div className="kpi">
+              <div className="kpi-label">Columns</div>
+              <div className="kpi-val">{profile.column_count}</div>
+            </div>
+            <div className="kpi">
+              <div className="kpi-label">Cols with Nulls / Blanks</div>
+              <div
+                className="kpi-val"
+                style={{
+                  color: colsWithIssuesCount > 0 ? "#fbbf24" : "#22c55e",
+                }}
+              >
+                {colsWithIssuesCount}
+              </div>
+            </div>
+            <div className="kpi">
+              <div className="kpi-label">Load &amp; Profile Time</div>
+              <div className="kpi-val">{profile.duration_ms} ms</div>
+            </div>
+          </div>
+
+          {/* Sub-Tabs Card */}
+          <div className="card">
+            <div
+              className="row-flex"
+              style={{
+                justifyContent: "space-between",
+                marginBottom: 14,
+                borderBottom: "1px solid var(--border)",
+                paddingBottom: 10,
+              }}
+            >
+              <div className="row-flex" style={{ gap: 6 }}>
+                <button
+                  className={`btn btn-sm ${subTab === "preview" ? "btn-primary" : ""}`}
+                  onClick={() => setSubTab("preview")}
+                >
+                  <Table2 size={14} />
+                  Data Preview
+                </button>
+                <button
+                  className={`btn btn-sm ${subTab === "pivot" ? "btn-primary" : ""}`}
+                  onClick={() => setSubTab("pivot")}
+                >
+                  <BarChart3 size={14} />
+                  Pivot Chart &amp; Table
+                </button>
+                <button
+                  className={`btn btn-sm ${subTab === "profile" ? "btn-primary" : ""}`}
+                  onClick={() => setSubTab("profile")}
+                >
+                  <KeyRound size={14} />
+                  Column Profile &amp; Duplicates
+                </button>
+              </div>
+
+              <span className="chip mono">{profile.file_name}</span>
+            </div>
+
+            {/* SUB-TAB 1: DATA PREVIEW WITH FILTER */}
+            {subTab === "preview" && (
+              <div className="stack">
+                <div
+                  className="row-flex"
+                  style={{
+                    gap: 8,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "rgba(15, 23, 42, 0.45)",
+                    border: "1px solid var(--border)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Filter size={14} color="#38bdf8" />
+                  <select
+                    className="select"
+                    style={{ width: 200 }}
+                    value={filterCol}
+                    onChange={(e) => setFilterCol(e.target.value)}
+                  >
+                    <option value="">Filter column…</option>
+                    {profile.columns.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    className="input"
+                    style={{ width: 220 }}
+                    placeholder="Contains text (case-insensitive)…"
+                    value={filterVal}
+                    disabled={nullsOnly || !filterCol}
+                    onChange={(e) => setFilterVal(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleApplyFilter();
+                    }}
+                  />
+
+                  <label
+                    className="row-flex"
+                    style={{ fontSize: 12, cursor: "pointer", gap: 6 }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={nullsOnly}
+                      disabled={!filterCol}
+                      onChange={(e) => setNullsOnly(e.target.checked)}
+                    />
+                    Null / Blank only
+                  </label>
+
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={!filterCol || (!nullsOnly && !filterVal.trim())}
+                    onClick={handleApplyFilter}
+                  >
+                    Apply Filter
+                  </button>
+
+                  {hasActiveFilter && (
+                    <button className="btn btn-sm" onClick={handleClearFilter}>
+                      <X size={13} />
+                      Clear
+                    </button>
+                  )}
+
+                  {hasActiveFilter && page && (
+                    <span className="badge badge-warn">
+                      Filtered: {page.total_rows.toLocaleString()} /{" "}
+                      {profile.row_count.toLocaleString()} rows
+                    </span>
+                  )}
+                </div>
+
+                <VirtualPreviewTable
+                  page={page}
+                  loading={pageLoading}
+                  onPageChange={(nextOffset) =>
+                    loadPage(
+                      profile.result_id,
+                      nextOffset,
+                      pageLimit,
+                      appliedFilter
+                    )
+                  }
+                  onLimitChange={(nextLimit) => {
+                    setPageLimit(nextLimit);
+                    loadPage(profile.result_id, 0, nextLimit, appliedFilter);
+                  }}
+                />
+              </div>
+            )}
+
+            {/* SUB-TAB 2: PIVOT CHART & TABLE */}
+            {subTab === "pivot" && (
+              <ResultPivotView
+                resultId={profile.result_id}
+                columns={profile.columns}
+              />
+            )}
+
+            {/* SUB-TAB 3: COLUMN PROFILE & COMPOSITE DUPLICATE CHECKER */}
+            {subTab === "profile" && (
+              <div className="stack">
+                {/* Composite Key Duplicate Checker */}
+                <div
+                  style={{
+                    padding: 14,
+                    borderRadius: 10,
+                    background: "rgba(15, 23, 42, 0.45)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div
+                    className="row-flex"
+                    style={{
+                      justifyContent: "space-between",
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div
+                      className="row-flex"
+                      style={{ fontWeight: 700, fontSize: 13 }}
+                    >
+                      <KeyRound size={15} color="#38bdf8" />
+                      Single / Composite Key Duplicate Checker
+                    </div>
+                    <div className="row-flex" style={{ gap: 10 }}>
+                      <label
+                        className="row-flex"
+                        style={{ fontSize: 12, cursor: "pointer", gap: 6 }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={dupTrimCi}
+                          onChange={(e) => setDupTrimCi(e.target.checked)}
+                        />
+                        Trim &amp; Case-Insensitive
+                      </label>
+                      {dupKeyCols.length > 0 && (
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setDupKeyCols([]);
+                            setDupResult(null);
+                          }}
+                        >
+                          Clear Keys
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-sm btn-primary"
+                        disabled={dupKeyCols.length === 0 || dupLoading}
+                        onClick={handleCheckDuplicates}
+                      >
+                        {dupLoading
+                          ? "Checking…"
+                          : `Check Duplicates (${dupKeyCols.length} col${dupKeyCols.length === 1 ? "" : "s"})`}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                    Click one or more columns below to verify uniqueness (e.g.
+                    select a primary key or composite key):
+                  </div>
+
+                  <div
+                    className="row-flex"
+                    style={{
+                      flexWrap: "wrap",
+                      gap: 6,
+                      maxHeight: 110,
+                      overflowY: "auto",
+                    }}
+                  >
+                    {profile.columns.map((c) => {
+                      const active = dupKeyCols.includes(c);
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          className={`btn btn-sm mono ${active ? "btn-primary" : ""}`}
+                          style={{ fontSize: 11, padding: "4px 9px" }}
+                          onClick={() => toggleDupKeyCol(c)}
+                        >
+                          {c}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {dupResult && (
+                    <div style={{ marginTop: 12 }}>
+                      {dupResult.duplicate_key_groups === 0 ? (
+                        <div className="alert alert-ok row-flex">
+                          <CheckCircle2 size={16} />
+                          <span>
+                            <strong>All keys unique!</strong>{" "}
+                            {dupResult.distinct_keys.toLocaleString()} distinct
+                            key combinations across{" "}
+                            {dupResult.total_rows.toLocaleString()} rows for{" "}
+                            <span className="mono">
+                              [{dupResult.key_columns.join(", ")}]
+                            </span>
+                            .
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="stack" style={{ gap: 10 }}>
+                          <div className="alert alert-warn row-flex">
+                            <AlertTriangle size={16} />
+                            <span>
+                              Found{" "}
+                              <strong>
+                                {dupResult.duplicate_key_groups.toLocaleString()}
+                              </strong>{" "}
+                              duplicate key groups (
+                              <strong>
+                                {dupResult.extra_duplicate_rows.toLocaleString()}
+                              </strong>{" "}
+                              extra duplicate rows) for{" "}
+                              <span className="mono">
+                                [{dupResult.key_columns.join(", ")}]
+                              </span>
+                              .
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              maxHeight: 240,
+                              overflowY: "auto",
+                              border: "1px solid var(--border)",
+                              borderRadius: 8,
+                            }}
+                          >
+                            <table className="table">
+                              <thead>
+                                <tr>
+                                  {dupResult.key_columns.map((kc) => (
+                                    <th key={kc} className="mono">
+                                      {kc}
+                                    </th>
+                                  ))}
+                                  <th style={{ textAlign: "right" }}>
+                                    Occurrences
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {dupResult.top_duplicates.map((grp, i) => (
+                                  <tr key={i}>
+                                    {grp.values.map((val, j) => (
+                                      <td key={j} className="mono">
+                                        {val}
+                                      </td>
+                                    ))}
+                                    <td
+                                      className="mono"
+                                      style={{
+                                        textAlign: "right",
+                                        fontWeight: 700,
+                                        color: "#fbbf24",
+                                      }}
+                                    >
+                                      {grp.count.toLocaleString()}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Per-Column Quality Profile Table */}
+                <div>
+                  <div
+                    className="row-flex"
+                    style={{
+                      justifyContent: "space-between",
+                      marginBottom: 10,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>
+                      Per-Column Data Quality ({filteredProfiles.length} /{" "}
+                      {profile.profiles.length} columns)
+                    </div>
+                    <div className="row-flex" style={{ gap: 10 }}>
+                      <input
+                        className="input"
+                        style={{ width: 200 }}
+                        placeholder="Search column name…"
+                        value={profileSearch}
+                        onChange={(e) => setProfileSearch(e.target.value)}
+                      />
+                      <label
+                        className="row-flex"
+                        style={{ fontSize: 12, cursor: "pointer", gap: 6 }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={issuesOnly}
+                          onChange={(e) => setIssuesOnly(e.target.checked)}
+                        />
+                        Nulls / Blanks / Dups only
+                      </label>
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      overflowX: "auto",
+                      maxHeight: 420,
+                      overflowY: "auto",
+                      border: "1px solid var(--border)",
+                      borderRadius: 8,
+                    }}
+                  >
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Column</th>
+                          <th>Type</th>
+                          <th style={{ textAlign: "right" }}>Nulls</th>
+                          <th style={{ textAlign: "right" }}>Blanks</th>
+                          <th style={{ textAlign: "right" }}>Unique</th>
+                          <th style={{ textAlign: "right" }}>Duplicates</th>
+                          <th>Min / Max</th>
+                          <th>Sample Values</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredProfiles.map((colProf) => {
+                          const missingTotal =
+                            colProf.null_count + colProf.blank_count;
+                          return (
+                            <tr key={colProf.name}>
+                              <td className="mono" style={{ fontWeight: 600 }}>
+                                {colProf.name}
+                              </td>
+                              <td className="mono muted" style={{ fontSize: 11 }}>
+                                {colProf.dtype}
+                              </td>
+                              <td
+                                className="mono"
+                                style={{
+                                  textAlign: "right",
+                                  color:
+                                    colProf.null_count > 0
+                                      ? "#f87171"
+                                      : undefined,
+                                  fontWeight:
+                                    colProf.null_count > 0 ? 700 : undefined,
+                                }}
+                              >
+                                {colProf.null_count.toLocaleString()}
+                              </td>
+                              <td
+                                className="mono"
+                                style={{
+                                  textAlign: "right",
+                                  color:
+                                    colProf.blank_count > 0
+                                      ? "#fbbf24"
+                                      : undefined,
+                                  fontWeight:
+                                    colProf.blank_count > 0 ? 700 : undefined,
+                                }}
+                              >
+                                {colProf.blank_count.toLocaleString()}
+                              </td>
+                              <td
+                                className="mono"
+                                style={{ textAlign: "right" }}
+                              >
+                                {colProf.unique_count.toLocaleString()}
+                              </td>
+                              <td
+                                className="mono"
+                                style={{ textAlign: "right" }}
+                              >
+                                {colProf.duplicate_count.toLocaleString()}
+                              </td>
+                              <td
+                                className="mono muted"
+                                style={{ fontSize: 11, maxWidth: 180 }}
+                              >
+                                {colProf.min_value || colProf.max_value
+                                  ? `${colProf.min_value ?? "—"} … ${colProf.max_value ?? "—"}`
+                                  : "—"}
+                              </td>
+                              <td
+                                className="mono muted"
+                                style={{ fontSize: 11, maxWidth: 220 }}
+                              >
+                                {colProf.sample_values.length > 0
+                                  ? colProf.sample_values.join(", ")
+                                  : "—"}
+                              </td>
+                              <td>
+                                {missingTotal > 0 ? (
+                                  <button
+                                    className="btn btn-sm"
+                                    style={{ fontSize: 11, padding: "3px 8px" }}
+                                    onClick={() =>
+                                      handleJumpToNulls(colProf.name)
+                                    }
+                                  >
+                                    View Nulls ({missingTotal})
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="badge badge-ok"
+                                    style={{ fontSize: 10 }}
+                                  >
+                                    Clean
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+};

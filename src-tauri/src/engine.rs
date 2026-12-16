@@ -1058,3 +1058,451 @@ pub fn get_result_pivot_data_impl(
         total_series_matched,
     })
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnProfile {
+    pub name: String,
+    pub dtype: String,
+    pub null_count: usize,
+    pub blank_count: usize,
+    pub non_empty_count: usize,
+    pub unique_count: usize,
+    pub duplicate_count: usize,
+    pub min_value: Option<String>,
+    pub max_value: Option<String>,
+    pub sample_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleCsvProfilePayload {
+    pub result_id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub duration_ms: u128,
+    pub columns: Vec<String>,
+    pub profiles: Vec<ColumnProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateKeyGroup {
+    pub values: Vec<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateCheckPayload {
+    pub key_columns: Vec<String>,
+    pub total_rows: usize,
+    pub distinct_keys: usize,
+    pub duplicate_key_groups: usize,
+    pub extra_duplicate_rows: usize,
+    pub top_duplicates: Vec<DuplicateKeyGroup>,
+}
+
+fn any_value_to_clean_string(val: AnyValue<'_>) -> String {
+    match val {
+        AnyValue::Null => String::new(),
+        AnyValue::String(s) => s.to_string(),
+        AnyValue::StringOwned(s) => s.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Loads a single CSV into the result cache (so Preview, Pivot Chart, and Export work directly)
+/// and returns per-column data quality statistics (nulls, blanks, uniques, duplicates, min/max, samples).
+pub fn inspect_single_csv_impl(csv_path: &str) -> Result<SingleCsvProfilePayload, String> {
+    let start = std::time::Instant::now();
+    let src = Path::new(csv_path);
+    if !src.is_file() {
+        return Err(format!("CSV file does not exist: {}", csv_path));
+    }
+
+    let file_name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| csv_path.to_string());
+    let file_stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "csv".to_string());
+
+    let mut df = LazyCsvReader::new(src)
+        .with_has_header(true)
+        .with_infer_schema_length(Some(1000))
+        .finish()
+        .map_err(|e| format!("Failed to scan CSV '{}': {}", csv_path, e))?
+        .collect()
+        .map_err(|e| format!("Failed to read CSV '{}': {}", csv_path, e))?;
+
+    let out_dir = results_dir()?;
+    let result_id = next_result_id(&format!("explore_{}", file_stem));
+    let parquet_path = out_dir.join(format!("{result_id}.parquet"));
+    let file = File::create(&parquet_path).map_err(|e| {
+        format!(
+            "Failed creating explorer parquet {}: {}",
+            parquet_path.display(),
+            e
+        )
+    })?;
+    ParquetWriter::new(file)
+        .finish(&mut df)
+        .map_err(|e| format!("Failed writing explorer parquet: {}", e))?;
+
+    if let Ok(mut guard) = result_registry().lock() {
+        guard.insert(result_id.clone(), parquet_path);
+    }
+
+    let row_count = df.height();
+    let columns: Vec<String> = df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    // Compute min/max for every column in one lazy pass
+    let mut minmax_exprs: Vec<Expr> = Vec::with_capacity(columns.len() * 2);
+    for (idx, c) in columns.iter().enumerate() {
+        minmax_exprs.push(
+            col(c)
+                .min()
+                .cast(DataType::String)
+                .alias(&format!("__min_{idx}")),
+        );
+        minmax_exprs.push(
+            col(c)
+                .max()
+                .cast(DataType::String)
+                .alias(&format!("__max_{idx}")),
+        );
+    }
+    let minmax_df = if !columns.is_empty() && row_count > 0 {
+        df.clone().lazy().select(minmax_exprs).collect().ok()
+    } else {
+        None
+    };
+
+    let mut profiles = Vec::with_capacity(columns.len());
+    for (idx, col_s) in df.get_columns().iter().enumerate() {
+        let name = col_s.name().to_string();
+        let dtype = format!("{}", col_s.dtype());
+        let null_count = col_s.null_count();
+
+        let blank_count = if matches!(col_s.dtype(), DataType::String) {
+            col_s
+                .str()
+                .map(|ca| {
+                    ca.into_iter()
+                        .filter(|opt| matches!(opt, Some(s) if s.trim().is_empty()))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let non_empty_count = row_count.saturating_sub(null_count + blank_count);
+        let raw_unique = col_s.n_unique().unwrap_or(0);
+        // n_unique in Polars counts Null as a distinct value if nulls are present
+        let unique_non_null = if null_count > 0 {
+            raw_unique.saturating_sub(1)
+        } else {
+            raw_unique
+        };
+        let non_null_count = row_count.saturating_sub(null_count);
+        let duplicate_count = non_null_count.saturating_sub(unique_non_null);
+
+        // Collect up to 4 distinct non-empty sample values (scan up to 5000 rows max)
+        let mut sample_values: Vec<String> = Vec::new();
+        let mut seen_samples: HashSet<String> = HashSet::new();
+        let scan_cap = row_count.min(5000);
+        for r in 0..scan_cap {
+            if let Ok(av) = col_s.get(r) {
+                let s = any_value_to_clean_string(av);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen_samples.insert(trimmed.to_string()) {
+                    sample_values.push(trimmed.to_string());
+                    if sample_values.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let min_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__min_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+        let max_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__max_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+
+        profiles.push(ColumnProfile {
+            name,
+            dtype,
+            null_count,
+            blank_count,
+            non_empty_count,
+            unique_count: unique_non_null,
+            duplicate_count,
+            min_value,
+            max_value,
+            sample_values,
+        });
+    }
+
+    Ok(SingleCsvProfilePayload {
+        result_id,
+        file_name,
+        file_path: csv_path.to_string(),
+        row_count,
+        column_count: columns.len(),
+        duration_ms: start.elapsed().as_millis(),
+        columns,
+        profiles,
+    })
+}
+
+/// Checks for duplicate values on one or more key columns (single or composite key) in a cached result.
+pub fn check_csv_duplicates_impl(
+    result_id: &str,
+    key_columns: &[String],
+    trim_and_ci: bool,
+    limit: usize,
+) -> Result<DuplicateCheckPayload, String> {
+    if key_columns.is_empty() {
+        return Err("Select at least one key column to check for duplicates.".to_string());
+    }
+
+    let path = lookup_result_path(result_id)?;
+    let safe_limit = limit.clamp(1, 500);
+
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?;
+    let schema = lf
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema for '{}': {}", result_id, e))?;
+    let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+
+    let mut resolved_keys: Vec<String> = Vec::with_capacity(key_columns.len());
+    for k in key_columns {
+        let resolved = resolve_column_name(&available_cols, k, "duplicate key check")?;
+        resolved_keys.push(resolved);
+    }
+
+    let total_df = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?
+        .select([len().alias("__total")])
+        .collect()
+        .map_err(|e| format!("Failed counting rows: {}", e))?;
+    let total_rows = total_df
+        .column("__total")
+        .ok()
+        .and_then(|c| c.get(0).ok())
+        .and_then(|v| match v {
+            AnyValue::UInt32(n) => Some(n as usize),
+            AnyValue::UInt64(n) => Some(n as usize),
+            AnyValue::Int64(n) => Some(n as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let mut key_exprs: Vec<Expr> = Vec::with_capacity(resolved_keys.len());
+    let mut temp_names: Vec<String> = Vec::with_capacity(resolved_keys.len());
+    for (idx, col_name) in resolved_keys.iter().enumerate() {
+        let alias = format!("__dup_k_{idx}");
+        let base = col(col_name)
+            .cast(DataType::String)
+            .fill_null(lit("<NULL>"));
+        let expr = if trim_and_ci {
+            base.str().strip_chars(lit(" \t\r\n")).str().to_lowercase()
+        } else {
+            base
+        };
+        key_exprs.push(expr.alias(&alias));
+        temp_names.push(alias);
+    }
+
+    let group_cols: Vec<Expr> = temp_names.iter().map(|n| col(n)).collect();
+    let grouped = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?
+        .with_columns(key_exprs)
+        .group_by(group_cols)
+        .agg([len().alias("__cnt")])
+        .collect()
+        .map_err(|e| format!("Failed grouping duplicate keys: {}", e))?;
+
+    let distinct_keys = grouped.height();
+
+    let dups_df = grouped
+        .lazy()
+        .filter(col("__cnt").gt(lit(1u32)))
+        .sort(
+            ["__cnt"],
+            SortMultipleOptions::default().with_order_descending(true),
+        )
+        .collect()
+        .map_err(|e| format!("Failed filtering duplicate keys: {}", e))?;
+
+    let duplicate_key_groups = dups_df.height();
+    let cnt_col = dups_df.column("__cnt").map_err(|e| e.to_string())?;
+    let mut extra_duplicate_rows = 0usize;
+    for i in 0..duplicate_key_groups {
+        let c = cnt_col
+            .get(i)
+            .ok()
+            .and_then(|v| match v {
+                AnyValue::UInt32(n) => Some(n as usize),
+                AnyValue::UInt64(n) => Some(n as usize),
+                AnyValue::Int64(n) => Some(n as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        extra_duplicate_rows += c.saturating_sub(1);
+    }
+
+    let take_n = duplicate_key_groups.min(safe_limit);
+    let mut top_duplicates = Vec::with_capacity(take_n);
+    for i in 0..take_n {
+        let mut values = Vec::with_capacity(temp_names.len());
+        for tname in &temp_names {
+            let v = dups_df
+                .column(tname)
+                .ok()
+                .and_then(|c| c.get(i).ok())
+                .map(any_value_to_clean_string)
+                .unwrap_or_default();
+            values.push(v);
+        }
+        let count = cnt_col
+            .get(i)
+            .ok()
+            .and_then(|v| match v {
+                AnyValue::UInt32(n) => Some(n as usize),
+                AnyValue::UInt64(n) => Some(n as usize),
+                AnyValue::Int64(n) => Some(n as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        top_duplicates.push(DuplicateKeyGroup { values, count });
+    }
+
+    Ok(DuplicateCheckPayload {
+        key_columns: resolved_keys,
+        total_rows,
+        distinct_keys,
+        duplicate_key_groups,
+        extra_duplicate_rows,
+        top_duplicates,
+    })
+}
+
+/// Paginated preview with optional single-column substring or null/blank filter.
+pub fn get_filtered_result_page_impl(
+    result_id: &str,
+    filter_column: Option<&str>,
+    filter_value: Option<&str>,
+    nulls_only: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<PreviewPage, String> {
+    let fcol = filter_column.map(str::trim).filter(|s| !s.is_empty());
+    let fval = filter_value.map(str::trim).filter(|s| !s.is_empty());
+
+    if fcol.is_none() || (!nulls_only && fval.is_none()) {
+        return get_result_page_impl(result_id, offset, limit);
+    }
+
+    let path = lookup_result_path(result_id)?;
+    let safe_limit = limit.clamp(1, 5000);
+
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?;
+    let schema = lf
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema for '{}': {}", result_id, e))?;
+    let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+    let resolved_col = resolve_column_name(&available_cols, fcol.unwrap(), "preview filter")?;
+
+    let filtered_lf = if nulls_only {
+        lf.filter(
+            col(&resolved_col).is_null().or(col(&resolved_col)
+                .cast(DataType::String)
+                .str()
+                .strip_chars(lit(" \t\r\n"))
+                .eq(lit(""))),
+        )
+    } else {
+        let needle = fval.unwrap().to_lowercase();
+        lf.filter(
+            col(&resolved_col)
+                .cast(DataType::String)
+                .fill_null(lit(""))
+                .str()
+                .to_lowercase()
+                .str()
+                .contains_literal(lit(needle)),
+        )
+    };
+
+    let count_df = filtered_lf
+        .clone()
+        .select([len().alias("__total")])
+        .collect()
+        .map_err(|e| format!("Failed counting filtered rows: {}", e))?;
+    let total_rows = count_df
+        .column("__total")
+        .ok()
+        .and_then(|c| c.get(0).ok())
+        .and_then(|v| match v {
+            AnyValue::UInt32(n) => Some(n as usize),
+            AnyValue::UInt64(n) => Some(n as usize),
+            AnyValue::Int64(n) => Some(n as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let page_df = filtered_lf
+        .slice(offset as i64, safe_limit as u32)
+        .collect()
+        .map_err(|e| format!("Failed slicing filtered page: {}", e))?;
+
+    let columns: Vec<String> = page_df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut rows = Vec::with_capacity(page_df.height());
+    for row_idx in 0..page_df.height() {
+        let mut row = Vec::with_capacity(columns.len());
+        for col_series in page_df.get_columns() {
+            let val = col_series
+                .get(row_idx)
+                .map(|v| match v {
+                    AnyValue::Null => "".to_string(),
+                    AnyValue::String(s) => s.to_string(),
+                    AnyValue::StringOwned(s) => s.to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            row.push(val);
+        }
+        rows.push(row);
+    }
+
+    Ok(PreviewPage {
+        total_rows,
+        offset,
+        limit: safe_limit,
+        columns,
+        rows,
+    })
+}
+

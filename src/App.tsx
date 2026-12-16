@@ -4,11 +4,13 @@ import {
   Code2,
   Database,
   FilePenLine,
+  FileSearch,
   Layers,
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
+import { CsvExplorer } from "./pages/CsvExplorer";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
 import { JoinRunner } from "./pages/JoinRunner";
 import { RuleEditor } from "./pages/RuleEditor";
@@ -242,6 +244,13 @@ export const App: React.FC = () => {
             File Sets &amp; Pre-Check
           </button>
           <button
+            className={`nav-tab ${activeTab === "explorer" ? "active" : ""}`}
+            onClick={() => setActiveTab("explorer")}
+          >
+            <FileSearch size={15} />
+            CSV Explorer
+          </button>
+          <button
             className={`nav-tab ${activeTab === "runner" ? "active" : ""}`}
             onClick={() => setActiveTab("runner")}
           >
@@ -315,6 +324,13 @@ export const App: React.FC = () => {
           />
         )}
 
+        {activeTab === "explorer" && (
+          <CsvExplorer
+            folderPath={session.folder_path}
+            folderCsvs={folderCsvs}
+          />
+        )}
+
         {activeTab === "runner" && (
           <JoinRunner
             workspace={workspace}
@@ -346,6 +362,7 @@ export const App: React.FC = () => {
         isOpen={promptOpen}
         canDismiss={
           isSessionConfigured ||
+          activeTab === "explorer" ||
           activeTab === "generator" ||
           activeTab === "editor"
         }

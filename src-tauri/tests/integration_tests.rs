@@ -871,3 +871,85 @@ fn test_result_pivot_2d_and_filter() {
     assert_eq!(filtered.row_labels, vec!["EMEA"]);
     assert!((filtered.grand_total - 150.0).abs() < 1e-6);
 }
+
+#[test]
+fn test_single_csv_explorer_profile_duplicates_filter_and_pivot() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("inventory.csv");
+    fs::write(
+        &csv_path,
+        "item_id,region,qty,note\nI1,APAC,10,ok\nI2,APAC,20,\nI1,apac,15,dup\nI3,EMEA,5,   \n",
+    )
+    .unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    assert_eq!(profile.row_count, 4);
+    assert_eq!(profile.column_count, 4);
+    assert_eq!(profile.file_name, "inventory.csv");
+
+    let note_prof = profile
+        .profiles
+        .iter()
+        .find(|p| p.name == "note")
+        .unwrap();
+    assert_eq!(note_prof.null_count, 1);
+    assert_eq!(note_prof.blank_count, 1);
+
+    // Composite key duplicate check (case-insensitive + trimmed): (item_id, region) -> ("i1", "apac") appears twice
+    let dups = tat_csv_analyser_lib::engine::check_csv_duplicates_impl(
+        &profile.result_id,
+        &["item_id".to_string(), "region".to_string()],
+        true,
+        10,
+    )
+    .unwrap();
+    assert_eq!(dups.total_rows, 4);
+    assert_eq!(dups.distinct_keys, 3);
+    assert_eq!(dups.duplicate_key_groups, 1);
+    assert_eq!(dups.extra_duplicate_rows, 1);
+    assert_eq!(dups.top_duplicates[0].count, 2);
+
+    // Filtered page: nulls_only on "note" -> 2 rows (empty + whitespace)
+    let null_page = tat_csv_analyser_lib::engine::get_filtered_result_page_impl(
+        &profile.result_id,
+        Some("note"),
+        None,
+        true,
+        0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(null_page.total_rows, 2);
+
+    // Filtered page: substring on "region" = "emea" -> 1 row
+    let emea_page = tat_csv_analyser_lib::engine::get_filtered_result_page_impl(
+        &profile.result_id,
+        Some("region"),
+        Some("emea"),
+        false,
+        0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(emea_page.total_rows, 1);
+
+    // Pivot directly on single-CSV result_id
+    let pivot = tat_csv_analyser_lib::engine::get_result_pivot_data_impl(
+        &profile.result_id,
+        "item_id",
+        None,
+        Some("qty"),
+        "sum",
+        None,
+        None,
+        "total_desc",
+        10,
+        10,
+    )
+    .unwrap();
+    assert_eq!(pivot.row_labels[0], "I1");
+    assert!((pivot.row_totals[0] - 25.0).abs() < 1e-6);
+    assert!((pivot.grand_total - 50.0).abs() < 1e-6);
+}
+
