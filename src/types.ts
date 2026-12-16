@@ -175,6 +175,44 @@ export interface PivotDataPayload {
   total_series_matched: number;
 }
 
+export interface PivotMetricSpec {
+  aggregation: "count" | "sum" | "mean" | "min" | "max";
+  value_column?: string | null;
+}
+
+export interface PivotFilterSpec {
+  column: string;
+  value: string;
+  exact: boolean;
+}
+
+export interface PivotQueryRequest {
+  result_id: string;
+  row_columns: string[];
+  series_columns: string[];
+  metrics: PivotMetricSpec[];
+  filters: PivotFilterSpec[];
+  sort_by: "total_desc" | "label_asc";
+  max_rows: number;
+  max_series: number;
+}
+
+export interface MultiPivotPayload {
+  row_columns: string[];
+  series_columns: string[];
+  metric_labels: string[];
+  row_tuples: string[][];
+  row_labels: string[];
+  series_labels: string[];
+  matrix: number[][];
+  row_totals: number[];
+  col_totals: number[];
+  grand_total: number;
+  total_rows_matched: number;
+  total_series_matched: number;
+  rows_after_filter: number;
+}
+
 export interface ColumnProfile {
   name: string;
   dtype: string;

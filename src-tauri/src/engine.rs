@@ -1074,6 +1074,400 @@ pub fn get_result_pivot_data_impl(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PivotMetricSpec {
+    pub aggregation: String,
+    pub value_column: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PivotFilterSpec {
+    pub column: String,
+    pub value: String,
+    #[serde(default)]
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PivotQueryRequest {
+    pub result_id: String,
+    pub row_columns: Vec<String>,
+    pub series_columns: Vec<String>,
+    pub metrics: Vec<PivotMetricSpec>,
+    pub filters: Vec<PivotFilterSpec>,
+    pub sort_by: String,
+    pub max_rows: usize,
+    pub max_series: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPivotPayload {
+    pub row_columns: Vec<String>,
+    pub series_columns: Vec<String>,
+    pub metric_labels: Vec<String>,
+    pub row_tuples: Vec<Vec<String>>,
+    pub row_labels: Vec<String>,
+    pub series_labels: Vec<String>,
+    /// matrix[row_idx][series_idx]
+    pub matrix: Vec<Vec<f64>>,
+    pub row_totals: Vec<f64>,
+    pub col_totals: Vec<f64>,
+    pub grand_total: f64,
+    pub total_rows_matched: usize,
+    pub total_series_matched: usize,
+    pub rows_after_filter: usize,
+}
+
+/// Computes a multi-column Pivot Table / Pivot Chart directly in Polars:
+/// - Multiple Row columns (separate columns in table, " | "-joined labels on chart)
+/// - Multiple Column/Series fields (" | "-joined column groups)
+/// - Multiple Value metrics (Count, Sum, Mean, Min, Max) in a single Polars group_by pass
+/// - Multiple Filters (case-insensitive substring or exact match)
+pub fn get_result_multi_pivot_data_impl(
+    req: &PivotQueryRequest,
+) -> Result<MultiPivotPayload, String> {
+    let path = lookup_result_path(&req.result_id)?;
+    let row_limit = req.max_rows.clamp(2, 200);
+    let series_limit = req.max_series.clamp(1, 30);
+
+    let mut lf_schema = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", req.result_id, e))?;
+    let schema = lf_schema
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema for '{}': {}", req.result_id, e))?;
+    let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+
+    // Resolve row columns (deduplicated, preserving order)
+    let mut row_cols: Vec<String> = Vec::new();
+    for rc in &req.row_columns {
+        let trimmed = rc.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_column_name(&available_cols, trimmed, "pivot row")?;
+        if !row_cols.contains(&resolved) {
+            row_cols.push(resolved);
+        }
+    }
+    if row_cols.is_empty() {
+        return Err("Select at least one Row column for the pivot.".to_string());
+    }
+
+    // Resolve series columns (deduplicated, excluding any already in row_cols)
+    let mut series_cols: Vec<String> = Vec::new();
+    for sc in &req.series_columns {
+        let trimmed = sc.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_column_name(&available_cols, trimmed, "pivot series")?;
+        if !row_cols.contains(&resolved) && !series_cols.contains(&resolved) {
+            series_cols.push(resolved);
+        }
+    }
+
+    // Build metric expressions (default to Count if empty)
+    let effective_metrics: Vec<PivotMetricSpec> = if req.metrics.is_empty() {
+        vec![PivotMetricSpec {
+            aggregation: "count".to_string(),
+            value_column: None,
+        }]
+    } else {
+        req.metrics.clone()
+    };
+
+    let mut agg_exprs: Vec<Expr> = Vec::with_capacity(effective_metrics.len());
+    let mut metric_labels: Vec<String> = Vec::with_capacity(effective_metrics.len());
+    for (idx, m) in effective_metrics.iter().enumerate() {
+        let agg_kind = m.aggregation.trim().to_ascii_lowercase();
+        let alias = format!("__m_{idx}");
+        let (expr, label) = match agg_kind.as_str() {
+            "count" => (len().cast(DataType::Float64).alias(&alias), "Count".to_string()),
+            "sum" | "mean" | "min" | "max" => {
+                let raw_val = m
+                    .value_column
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "Select a Values column for {} aggregation.",
+                            agg_kind.to_ascii_uppercase()
+                        )
+                    })?;
+                let resolved_val = resolve_column_name(&available_cols, raw_val, "pivot value")?;
+                let c = col(&resolved_val).cast(DataType::Float64);
+                let e = match agg_kind.as_str() {
+                    "sum" => c.sum(),
+                    "mean" => c.mean(),
+                    "min" => c.min(),
+                    _ => c.max(),
+                }
+                .alias(&alias);
+                let lbl = format!("{}({})", agg_kind.to_ascii_uppercase(), resolved_val);
+                (e, lbl)
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported aggregation '{}'. Expected count, sum, mean, min, or max.",
+                    other
+                ));
+            }
+        };
+        agg_exprs.push(expr);
+        metric_labels.push(label);
+    }
+
+    // Apply all filters sequentially
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", req.result_id, e))?;
+    for flt in &req.filters {
+        let f_col_raw = flt.column.trim();
+        let f_val_raw = flt.value.trim();
+        if f_col_raw.is_empty() || f_val_raw.is_empty() {
+            continue;
+        }
+        let resolved_fcol = resolve_column_name(&available_cols, f_col_raw, "pivot filter")?;
+        let needle = f_val_raw.to_ascii_lowercase();
+        let norm_col = col(&resolved_fcol)
+            .cast(DataType::String)
+            .fill_null(lit(""))
+            .str()
+            .strip_chars(lit(" \t\r\n"))
+            .str()
+            .to_lowercase();
+        if flt.exact {
+            lf = lf.filter(norm_col.eq(lit(needle)));
+        } else {
+            lf = lf.filter(norm_col.str().contains_literal(lit(needle)));
+        }
+    }
+
+    // Count rows matching filters
+    let count_df = lf
+        .clone()
+        .select([len().alias("__total")])
+        .collect()
+        .map_err(|e| format!("Failed counting filtered rows: {}", e))?;
+    let rows_after_filter = count_df
+        .column("__total")
+        .ok()
+        .and_then(|c| c.get(0).ok())
+        .and_then(|v| match v {
+            AnyValue::UInt32(n) => Some(n as usize),
+            AnyValue::UInt64(n) => Some(n as usize),
+            AnyValue::Int64(n) => Some(n as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    // Prepare group-by columns for rows + series
+    let mut with_cols: Vec<Expr> = Vec::with_capacity(row_cols.len() + series_cols.len());
+    let mut group_by_cols: Vec<Expr> = Vec::with_capacity(row_cols.len() + series_cols.len());
+    let mut row_aliases: Vec<String> = Vec::with_capacity(row_cols.len());
+    let mut series_aliases: Vec<String> = Vec::with_capacity(series_cols.len());
+
+    for (idx, rc) in row_cols.iter().enumerate() {
+        let alias = format!("__r_{idx}");
+        with_cols.push(
+            col(rc)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias(&alias),
+        );
+        group_by_cols.push(col(&alias));
+        row_aliases.push(alias);
+    }
+    for (idx, sc) in series_cols.iter().enumerate() {
+        let alias = format!("__s_{idx}");
+        with_cols.push(
+            col(sc)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias(&alias),
+        );
+        group_by_cols.push(col(&alias));
+        series_aliases.push(alias);
+    }
+
+    let grouped_df = lf
+        .with_columns(with_cols)
+        .group_by(group_by_cols)
+        .agg(agg_exprs)
+        .collect()
+        .map_err(|e| format!("Failed computing multi-column pivot aggregation: {}", e))?;
+
+    // Collect row tuples, series keys, and metric values
+    let mut row_tuple_by_label: HashMap<String, Vec<String>> = HashMap::new();
+    let mut row_sort_scores: HashMap<String, f64> = HashMap::new();
+    let mut ser_sort_scores: HashMap<String, f64> = HashMap::new();
+    // (row_label, series_key, metric_idx) -> value
+    let mut cells: HashMap<(String, String, usize), f64> = HashMap::new();
+
+    let n_metrics = metric_labels.len();
+    for i in 0..grouped_df.height() {
+        let mut r_tuple = Vec::with_capacity(row_aliases.len());
+        for ra in &row_aliases {
+            let v = grouped_df
+                .column(ra)
+                .ok()
+                .and_then(|c| c.get(i).ok())
+                .map(|av| match av {
+                    AnyValue::String(s) => s.to_string(),
+                    AnyValue::StringOwned(s) => s.to_string(),
+                    AnyValue::Null => "<NULL>".to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "<NULL>".to_string());
+            r_tuple.push(v);
+        }
+        let r_label = r_tuple.join(" | ");
+        row_tuple_by_label
+            .entry(r_label.clone())
+            .or_insert(r_tuple);
+
+        let s_key = if series_aliases.is_empty() {
+            String::new()
+        } else {
+            let mut s_parts = Vec::with_capacity(series_aliases.len());
+            for sa in &series_aliases {
+                let v = grouped_df
+                    .column(sa)
+                    .ok()
+                    .and_then(|c| c.get(i).ok())
+                    .map(|av| match av {
+                        AnyValue::String(s) => s.to_string(),
+                        AnyValue::StringOwned(s) => s.to_string(),
+                        AnyValue::Null => "<NULL>".to_string(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| "<NULL>".to_string());
+                s_parts.push(v);
+            }
+            s_parts.join(" | ")
+        };
+
+        for m_idx in 0..n_metrics {
+            let val = grouped_df
+                .column(&format!("__m_{m_idx}"))
+                .ok()
+                .and_then(|c| c.get(i).ok())
+                .and_then(|av| any_value_to_f64(&av))
+                .unwrap_or(0.0);
+            if m_idx == 0 {
+                *row_sort_scores.entry(r_label.clone()).or_insert(0.0) += val;
+                if !series_aliases.is_empty() {
+                    *ser_sort_scores.entry(s_key.clone()).or_insert(0.0) += val;
+                }
+            }
+            cells.insert((r_label.clone(), s_key.clone(), m_idx), val);
+        }
+    }
+
+    let total_rows_matched = row_sort_scores.len();
+
+    // Determine ordered series keys (if series_columns is non-empty)
+    let (total_series_matched, selected_series_keys): (usize, Vec<String>) =
+        if series_aliases.is_empty() {
+            (n_metrics, vec![String::new()])
+        } else {
+            let total_s = ser_sort_scores.len();
+            let mut ser_list: Vec<(String, f64)> = ser_sort_scores.into_iter().collect();
+            ser_list.sort_by(|a, b| {
+                b.1.abs()
+                    .partial_cmp(&a.1.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let keys: Vec<String> = ser_list
+                .into_iter()
+                .take(series_limit)
+                .map(|(k, _)| k)
+                .collect();
+            (total_s, keys)
+        };
+
+    // Build final flat column headers: (series_key, metric_idx, display_label)
+    let mut col_specs: Vec<(String, usize, String)> = Vec::new();
+    if series_aliases.is_empty() {
+        for (m_idx, m_lbl) in metric_labels.iter().enumerate() {
+            col_specs.push((String::new(), m_idx, m_lbl.clone()));
+        }
+    } else if n_metrics == 1 {
+        for sk in &selected_series_keys {
+            col_specs.push((sk.clone(), 0, sk.clone()));
+        }
+    } else {
+        for sk in &selected_series_keys {
+            for (m_idx, m_lbl) in metric_labels.iter().enumerate() {
+                col_specs.push((sk.clone(), m_idx, format!("{sk} · {m_lbl}")));
+            }
+        }
+    }
+    let series_labels: Vec<String> = col_specs.iter().map(|(_, _, lbl)| lbl.clone()).collect();
+
+    // Sort rows by primary metric total descending or alphabetically
+    let mut row_list: Vec<(String, f64)> = row_sort_scores.into_iter().collect();
+    if req.sort_by.eq_ignore_ascii_case("label_asc") {
+        row_list.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        row_list.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let row_labels: Vec<String> = row_list
+        .into_iter()
+        .take(row_limit)
+        .map(|(k, _)| k)
+        .collect();
+    let row_tuples: Vec<Vec<String>> = row_labels
+        .iter()
+        .map(|lbl| {
+            row_tuple_by_label
+                .get(lbl)
+                .cloned()
+                .unwrap_or_else(|| vec![lbl.clone()])
+        })
+        .collect();
+
+    let mut matrix = vec![vec![0.0_f64; col_specs.len()]; row_labels.len()];
+    let mut row_totals = vec![0.0_f64; row_labels.len()];
+    let mut col_totals = vec![0.0_f64; col_specs.len()];
+    let mut grand_total = 0.0_f64;
+
+    for (r_idx, r_lbl) in row_labels.iter().enumerate() {
+        for (c_idx, (sk, m_idx, _)) in col_specs.iter().enumerate() {
+            let v = *cells
+                .get(&(r_lbl.clone(), sk.clone(), *m_idx))
+                .unwrap_or(&0.0);
+            matrix[r_idx][c_idx] = v;
+            if *m_idx == 0 {
+                row_totals[r_idx] += v;
+                grand_total += v;
+            }
+            col_totals[c_idx] += v;
+        }
+    }
+
+    Ok(MultiPivotPayload {
+        row_columns: row_cols,
+        series_columns: series_cols,
+        metric_labels,
+        row_tuples,
+        row_labels,
+        series_labels,
+        matrix,
+        row_totals,
+        col_totals,
+        grand_total,
+        total_rows_matched,
+        total_series_matched,
+        rows_after_filter,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnProfile {
     pub name: String,
     pub dtype: String,

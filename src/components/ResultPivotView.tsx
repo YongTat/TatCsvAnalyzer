@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { BarChart3, Copy, RefreshCw, Table2 } from "lucide-react";
-import { PivotDataPayload } from "../types";
+import { BarChart3, Copy, Plus, RefreshCw, Table2, X } from "lucide-react";
+import {
+  MultiPivotPayload,
+  PivotFilterSpec,
+  PivotMetricSpec,
+} from "../types";
 
 interface ResultPivotViewProps {
   resultId: string | null;
@@ -34,7 +38,7 @@ function formatNum(n: number): string {
   return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
-function truncateLabel(label: string, maxLen = 14): string {
+function truncateLabel(label: string, maxLen = 16): string {
   return label.length > maxLen ? `${label.slice(0, maxLen - 1)}…` : label;
 }
 
@@ -42,14 +46,17 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   resultId,
   columns,
 }) => {
-  const [rowColumn, setRowColumn] = useState<string>(columns[0] ?? "");
-  const [seriesColumn, setSeriesColumn] = useState<string>(
-    columns.length > 1 ? columns[1] : ""
+  const [rowColumns, setRowColumns] = useState<string[]>(
+    columns.length > 0 ? [columns[0]] : []
   );
-  const [aggregation, setAggregation] = useState<string>("count");
-  const [valueColumn, setValueColumn] = useState<string>(
-    columns[columns.length - 1] ?? ""
+  const [seriesColumns, setSeriesColumns] = useState<string[]>(
+    columns.length > 1 ? [columns[1]] : []
   );
+  const [metrics, setMetrics] = useState<PivotMetricSpec[]>([
+    { aggregation: "count", value_column: null },
+  ]);
+  const [filters, setFilters] = useState<PivotFilterSpec[]>([]);
+
   const [chartStyle, setChartStyle] = useState<
     "grouped" | "stacked" | "line" | "table_only"
   >("grouped");
@@ -58,10 +65,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   );
   const [maxRows, setMaxRows] = useState<number>(20);
   const [maxSeries, setMaxSeries] = useState<number>(8);
-  const [filterColumn, setFilterColumn] = useState<string>("");
-  const [filterValue, setFilterValue] = useState<string>("");
 
-  const [data, setData] = useState<PivotDataPayload | null>(null);
+  const [data, setData] = useState<MultiPivotPayload | null>(null);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
   const [hovered, setHovered] = useState<{
     rowIdx: number;
@@ -71,36 +76,67 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copyMsg, setCopyMsg] = useState<string | null>(null);
 
+  // Sync selections when switching to a different CSV or join result
   useEffect(() => {
-    if (columns.length > 0 && !columns.includes(rowColumn)) {
-      setRowColumn(columns[0]);
-    }
-    if (seriesColumn && !columns.includes(seriesColumn)) {
-      setSeriesColumn("");
-    }
-    if (columns.length > 0 && !columns.includes(valueColumn)) {
-      setValueColumn(columns[columns.length - 1]);
-    }
-  }, [columns, rowColumn, seriesColumn, valueColumn]);
+    if (columns.length === 0) return;
+    setRowColumns((prev) => {
+      const valid = prev.filter((c) => columns.includes(c));
+      return valid.length > 0 ? valid : [columns[0]];
+    });
+    setSeriesColumns((prev) => prev.filter((c) => columns.includes(c)));
+    setMetrics((prev) =>
+      prev.map((m) =>
+        m.aggregation !== "count" &&
+        (!m.value_column || !columns.includes(m.value_column))
+          ? { ...m, value_column: columns[columns.length - 1] }
+          : m
+      )
+    );
+    setFilters((prev) => prev.filter((f) => columns.includes(f.column)));
+  }, [columns]);
 
-  const loadPivot = async () => {
-    if (!resultId || !rowColumn) return;
+  const loadPivot = async (
+    overrideRows?: string[],
+    overrideSeries?: string[],
+    overrideMetrics?: PivotMetricSpec[],
+    overrideFilters?: PivotFilterSpec[]
+  ) => {
+    const rCols = overrideRows ?? rowColumns;
+    const sCols = overrideSeries ?? seriesColumns;
+    const mSpecs = overrideMetrics ?? metrics;
+    const fSpecs = overrideFilters ?? filters;
+    if (!resultId || rCols.length === 0) return;
     setLoading(true);
     setError(null);
     setHovered(null);
     try {
-      const payload = await invoke<PivotDataPayload>("get_result_pivot_data", {
-        resultId,
-        rowColumn,
-        seriesColumn: seriesColumn || null,
-        valueColumn: aggregation === "count" ? null : valueColumn,
-        aggregation,
-        filterColumn: filterColumn || null,
-        filterValue: filterValue.trim() || null,
-        sortBy,
-        maxRows,
-        maxSeries,
-      });
+      const payload = await invoke<MultiPivotPayload>(
+        "get_result_multi_pivot_data",
+        {
+          request: {
+            result_id: resultId,
+            row_columns: rCols,
+            series_columns: sCols,
+            metrics: mSpecs.map((m) => ({
+              aggregation: m.aggregation,
+              value_column:
+                m.aggregation === "count"
+                  ? null
+                  : m.value_column || columns[columns.length - 1] || null,
+            })),
+            filters: fSpecs
+              .filter((f) => f.column.trim() && f.value.trim())
+              .map((f) => ({
+                column: f.column,
+                value: f.value.trim(),
+                exact: f.exact,
+              })),
+            sort_by: sortBy,
+            max_rows: maxRows,
+            max_series: maxSeries,
+          },
+        }
+      );
       setData(payload);
       setHiddenSeries(new Set());
     } catch (err) {
@@ -111,20 +147,86 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
     }
   };
 
+  const metricsKey = JSON.stringify(metrics);
+  const rowsKey = rowColumns.join("\0");
+  const seriesKey = seriesColumns.join("\0");
+
   useEffect(() => {
-    if (resultId && rowColumn) {
+    if (resultId && rowColumns.length > 0) {
       loadPivot();
     }
-  }, [
-    resultId,
-    rowColumn,
-    seriesColumn,
-    valueColumn,
-    aggregation,
-    sortBy,
-    maxRows,
-    maxSeries,
-  ]);
+  }, [resultId, rowsKey, seriesKey, metricsKey, sortBy, maxRows, maxSeries]);
+
+  const addRowColumn = (colName: string) => {
+    if (!colName || rowColumns.includes(colName)) return;
+    setRowColumns((prev) => [...prev, colName]);
+    setSeriesColumns((prev) => prev.filter((c) => c !== colName));
+  };
+
+  const removeRowColumn = (colName: string) => {
+    if (rowColumns.length <= 1) return;
+    setRowColumns((prev) => prev.filter((c) => c !== colName));
+  };
+
+  const addSeriesColumn = (colName: string) => {
+    if (!colName || seriesColumns.includes(colName) || rowColumns.includes(colName))
+      return;
+    setSeriesColumns((prev) => [...prev, colName]);
+  };
+
+  const removeSeriesColumn = (colName: string) => {
+    setSeriesColumns((prev) => prev.filter((c) => c !== colName));
+  };
+
+  const addMetric = () => {
+    setMetrics((prev) => [
+      ...prev,
+      {
+        aggregation: "sum",
+        value_column: columns[columns.length - 1] ?? null,
+      },
+    ]);
+  };
+
+  const updateMetric = (idx: number, patch: Partial<PivotMetricSpec>) => {
+    setMetrics((prev) =>
+      prev.map((m, i) => {
+        if (i !== idx) return m;
+        const next = { ...m, ...patch };
+        if (next.aggregation === "count") {
+          next.value_column = null;
+        } else if (!next.value_column) {
+          next.value_column = columns[columns.length - 1] ?? null;
+        }
+        return next;
+      })
+    );
+  };
+
+  const removeMetric = (idx: number) => {
+    if (metrics.length <= 1) return;
+    setMetrics((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const addFilter = () => {
+    if (columns.length === 0) return;
+    setFilters((prev) => [
+      ...prev,
+      { column: columns[0], value: "", exact: false },
+    ]);
+  };
+
+  const updateFilter = (idx: number, patch: Partial<PivotFilterSpec>) => {
+    setFilters((prev) =>
+      prev.map((f, i) => (i === idx ? { ...f, ...patch } : f))
+    );
+  };
+
+  const removeFilter = (idx: number) => {
+    const next = filters.filter((_, i) => i !== idx);
+    setFilters(next);
+    loadPivot(undefined, undefined, undefined, next);
+  };
 
   const toggleSeries = (label: string) => {
     setHiddenSeries((prev) => {
@@ -146,6 +248,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
       .map((x) => x.idx);
   }, [data, hiddenSeries]);
 
+  const showRowTotalCol = Boolean(data && data.metric_labels.length === 1);
+
   const handleCopyPivotCsv = async () => {
     if (!data) return;
     const esc = (s: string) =>
@@ -153,25 +257,36 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
         ? `"${s.replace(/"/g, '""')}"`
         : s;
     const header = [
-      esc(data.row_column),
+      ...data.row_columns.map(esc),
       ...visibleSeriesIndices.map((sIdx) => esc(data.series_labels[sIdx])),
-      "Total",
+      ...(showRowTotalCol ? ["Total"] : []),
     ].join(",");
 
-    const lines = data.row_labels.map((rLbl, rIdx) => {
+    const lines = data.row_labels.map((_, rIdx) => {
+      const rCells = (data.row_tuples[rIdx] ?? [data.row_labels[rIdx]]).map(esc);
       const vals = visibleSeriesIndices.map((sIdx) => data.matrix[rIdx][sIdx]);
       const rowTotal = vals.reduce((a, b) => a + b, 0);
-      return [esc(rLbl), ...vals.map((v) => String(v)), String(rowTotal)].join(
-        ","
-      );
+      return [
+        ...rCells,
+        ...vals.map((v) => String(v)),
+        ...(showRowTotalCol ? [String(rowTotal)] : []),
+      ].join(",");
     });
 
     const colTotals = visibleSeriesIndices.map((sIdx) =>
       data.row_labels.reduce((sum, _, rIdx) => sum + data.matrix[rIdx][sIdx], 0)
     );
     const grand = colTotals.reduce((a, b) => a + b, 0);
+    const grandLead = [
+      "Grand Total",
+      ...Array(Math.max(0, data.row_columns.length - 1)).fill(""),
+    ];
     lines.push(
-      ["Grand Total", ...colTotals.map(String), String(grand)].join(",")
+      [
+        ...grandLead,
+        ...colTotals.map(String),
+        ...(showRowTotalCol ? [String(grand)] : []),
+      ].join(",")
     );
 
     try {
@@ -186,7 +301,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   if (!resultId || columns.length === 0) {
     return (
       <div className="muted" style={{ padding: 20, textAlign: "center" }}>
-        Run a join pipeline to build a Pivot Chart &amp; Table here.
+        Run a join pipeline or inspect a CSV to build a Pivot Chart &amp; Table
+        here.
       </div>
     );
   }
@@ -236,7 +352,7 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
 
   return (
     <div>
-      {/* Excel-style Pivot Controls */}
+      {/* Excel-style Multi-Column Pivot Field Builder */}
       <div
         style={{
           padding: 12,
@@ -246,154 +362,376 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
           borderRadius: 8,
         }}
       >
-        <div className="row-flex" style={{ gap: 10, marginBottom: 10 }}>
-          <div>
-            <label className="field-label">Rows (X-Axis)</label>
-            <select
-              className="select mono"
-              style={{ width: 165 }}
-              value={rowColumn}
-              onChange={(e) => setRowColumn(e.target.value)}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+            gap: 10,
+            marginBottom: 10,
+          }}
+        >
+          {/* 1. ROWS (Multi-column) */}
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "rgba(15, 23, 42, 0.35)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 6 }}
             >
-              {columns.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="field-label">Columns / Series (Legend)</label>
-            <select
-              className="select mono"
-              style={{ width: 165 }}
-              value={seriesColumn}
-              onChange={(e) => setSeriesColumn(e.target.value)}
-            >
-              <option value="">(None — 1D)</option>
-              {columns
-                .filter((c) => c !== rowColumn)
-                .map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="field-label">Aggregation</label>
-            <select
-              className="select"
-              style={{ width: 105 }}
-              value={aggregation}
-              onChange={(e) => setAggregation(e.target.value)}
-            >
-              <option value="count">Count</option>
-              <option value="sum">Sum</option>
-              <option value="mean">Mean</option>
-              <option value="min">Min</option>
-              <option value="max">Max</option>
-            </select>
-          </div>
-
-          {aggregation !== "count" && (
-            <div>
-              <label className="field-label">Values Column</label>
+              <span className="field-label" style={{ marginBottom: 0 }}>
+                Rows (Group By) ({rowColumns.length})
+              </span>
               <select
                 className="select mono"
-                style={{ width: 165 }}
-                value={valueColumn}
-                onChange={(e) => setValueColumn(e.target.value)}
+                style={{ width: 145, fontSize: 11, padding: "3px 6px" }}
+                value=""
+                onChange={(e) => addRowColumn(e.target.value)}
               >
-                {columns.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
+                <option value="">+ Add Row Col</option>
+                {columns
+                  .filter((c) => !rowColumns.includes(c))
+                  .map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
               </select>
             </div>
-          )}
-
-          <div>
-            <label className="field-label">Chart Style</label>
-            <select
-              className="select"
-              style={{ width: 135 }}
-              value={chartStyle}
-              onChange={(e) =>
-                setChartStyle(
-                  e.target.value as
-                    | "grouped"
-                    | "stacked"
-                    | "line"
-                    | "table_only"
-                )
-              }
-            >
-              <option value="grouped">Grouped Bar</option>
-              <option value="stacked">Stacked Bar</option>
-              <option value="line">Multi-Line</option>
-              <option value="table_only">Pivot Table Only</option>
-            </select>
+            <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
+              {rowColumns.map((rc, idx) => (
+                <span
+                  key={rc}
+                  className="chip mono"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: 11,
+                    border: "1px solid var(--accent)",
+                  }}
+                >
+                  <span className="muted" style={{ fontSize: 10 }}>
+                    {idx + 1}.
+                  </span>
+                  {rc}
+                  {rowColumns.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeRowColumn(rc)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "var(--muted)",
+                        cursor: "pointer",
+                        padding: 0,
+                        display: "inline-flex",
+                      }}
+                      title={`Remove ${rc}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
           </div>
 
-          <div>
-            <label className="field-label">Sort Rows</label>
-            <select
-              className="select"
-              style={{ width: 115 }}
-              value={sortBy}
-              onChange={(e) =>
-                setSortBy(e.target.value as "total_desc" | "label_asc")
-              }
+          {/* 2. COLUMNS / SERIES (Multi-column) */}
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "rgba(15, 23, 42, 0.35)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 6 }}
             >
-              <option value="total_desc">Value ↓</option>
-              <option value="label_asc">Label A–Z</option>
-            </select>
+              <span className="field-label" style={{ marginBottom: 0 }}>
+                Columns / Series ({seriesColumns.length})
+              </span>
+              <select
+                className="select mono"
+                style={{ width: 150, fontSize: 11, padding: "3px 6px" }}
+                value=""
+                onChange={(e) => addSeriesColumn(e.target.value)}
+              >
+                <option value="">+ Add Series Col</option>
+                {columns
+                  .filter(
+                    (c) => !seriesColumns.includes(c) && !rowColumns.includes(c)
+                  )
+                  .map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
+              {seriesColumns.length === 0 ? (
+                <span className="muted" style={{ fontSize: 11 }}>
+                  None (1D grouping — add a column to split across columns)
+                </span>
+              ) : (
+                seriesColumns.map((sc, idx) => (
+                  <span
+                    key={sc}
+                    className="chip mono"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11,
+                      border: "1px solid #a78bfa",
+                    }}
+                  >
+                    <span className="muted" style={{ fontSize: 10 }}>
+                      {idx + 1}.
+                    </span>
+                    {sc}
+                    <button
+                      type="button"
+                      onClick={() => removeSeriesColumn(sc)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "var(--muted)",
+                        cursor: "pointer",
+                        padding: 0,
+                        display: "inline-flex",
+                      }}
+                      title={`Remove ${sc}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* 3. VALUES / METRICS (Multi-metric) */}
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "rgba(15, 23, 42, 0.35)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 6 }}
+            >
+              <span className="field-label" style={{ marginBottom: 0 }}>
+                Values / Metrics ({metrics.length})
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ fontSize: 11, padding: "2px 8px" }}
+                onClick={addMetric}
+              >
+                <Plus size={12} /> Add Metric
+              </button>
+            </div>
+            <div className="stack" style={{ gap: 6 }}>
+              {metrics.map((m, idx) => (
+                <div key={idx} className="row-flex" style={{ gap: 6 }}>
+                  <select
+                    className="select"
+                    style={{ width: 92, fontSize: 11, padding: "4px 6px" }}
+                    value={m.aggregation}
+                    onChange={(e) =>
+                      updateMetric(idx, {
+                        aggregation: e.target
+                          .value as PivotMetricSpec["aggregation"],
+                      })
+                    }
+                  >
+                    <option value="count">Count</option>
+                    <option value="sum">Sum</option>
+                    <option value="mean">Mean</option>
+                    <option value="min">Min</option>
+                    <option value="max">Max</option>
+                  </select>
+                  {m.aggregation !== "count" && (
+                    <select
+                      className="select mono"
+                      style={{ flex: 1, fontSize: 11, padding: "4px 6px" }}
+                      value={m.value_column ?? ""}
+                      onChange={(e) =>
+                        updateMetric(idx, { value_column: e.target.value })
+                      }
+                    >
+                      {columns.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {metrics.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ padding: "3px 6px" }}
+                      onClick={() => removeMetric(idx)}
+                      title="Remove metric"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 4. FILTERS (Multi-filter) */}
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "rgba(15, 23, 42, 0.35)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 6 }}
+            >
+              <span className="field-label" style={{ marginBottom: 0 }}>
+                Filters ({filters.length})
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ fontSize: 11, padding: "2px 8px" }}
+                onClick={addFilter}
+              >
+                <Plus size={12} /> Add Filter
+              </button>
+            </div>
+            {filters.length === 0 ? (
+              <span className="muted" style={{ fontSize: 11 }}>
+                No filters active (all rows included)
+              </span>
+            ) : (
+              <div className="stack" style={{ gap: 6 }}>
+                {filters.map((f, idx) => (
+                  <div key={idx} className="row-flex" style={{ gap: 5 }}>
+                    <select
+                      className="select mono"
+                      style={{ width: 120, fontSize: 11, padding: "4px 6px" }}
+                      value={f.column}
+                      onChange={(e) =>
+                        updateFilter(idx, { column: e.target.value })
+                      }
+                    >
+                      {columns.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="select"
+                      style={{ width: 78, fontSize: 11, padding: "4px 5px" }}
+                      value={f.exact ? "exact" : "contains"}
+                      onChange={(e) =>
+                        updateFilter(idx, {
+                          exact: e.target.value === "exact",
+                        })
+                      }
+                    >
+                      <option value="contains">contains</option>
+                      <option value="exact">equals</option>
+                    </select>
+                    <input
+                      className="input mono"
+                      style={{ flex: 1, minWidth: 80, fontSize: 11, padding: "4px 6px" }}
+                      value={f.value}
+                      onChange={(e) =>
+                        updateFilter(idx, { value: e.target.value })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") loadPivot();
+                      }}
+                      placeholder="value..."
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ padding: "3px 6px" }}
+                      onClick={() => removeFilter(idx)}
+                      title="Remove filter"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Second row: Quick Filter + Limits + Apply */}
+        {/* Display options + Apply + Copy CSV */}
         <div
           className="row-flex"
-          style={{ justifyContent: "space-between", gap: 10 }}
+          style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}
         >
-          <div className="row-flex" style={{ gap: 8 }}>
-            <span className="field-label" style={{ marginBottom: 0 }}>
-              Quick Filter:
-            </span>
-            <select
-              className="select mono"
-              style={{ width: 155 }}
-              value={filterColumn}
-              onChange={(e) => setFilterColumn(e.target.value)}
-            >
-              <option value="">(No filter)</option>
-              {columns.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-            {filterColumn && (
-              <input
-                className="input mono"
-                style={{ width: 180 }}
-                value={filterValue}
-                onChange={(e) => setFilterValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") loadPivot();
-                }}
-                placeholder="contains text..."
-              />
-            )}
+          <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
             <label className="row-flex muted" style={{ fontSize: 12, gap: 4 }}>
-              Rows:
+              Chart:
               <select
                 className="select"
-                style={{ width: 68 }}
+                style={{ width: 135 }}
+                value={chartStyle}
+                onChange={(e) =>
+                  setChartStyle(
+                    e.target.value as
+                      | "grouped"
+                      | "stacked"
+                      | "line"
+                      | "table_only"
+                  )
+                }
+              >
+                <option value="grouped">Grouped Bar</option>
+                <option value="stacked">Stacked Bar</option>
+                <option value="line">Multi-Line</option>
+                <option value="table_only">Pivot Table Only</option>
+              </select>
+            </label>
+
+            <label className="row-flex muted" style={{ fontSize: 12, gap: 4 }}>
+              Sort:
+              <select
+                className="select"
+                style={{ width: 112 }}
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(e.target.value as "total_desc" | "label_asc")
+                }
+              >
+                <option value="total_desc">Value ↓</option>
+                <option value="label_asc">Label A–Z</option>
+              </select>
+            </label>
+
+            <label className="row-flex muted" style={{ fontSize: 12, gap: 4 }}>
+              Max Rows:
+              <select
+                className="select"
+                style={{ width: 72 }}
                 value={maxRows}
                 onChange={(e) => setMaxRows(Number(e.target.value))}
               >
@@ -401,17 +739,16 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                 <option value={20}>20</option>
                 <option value={30}>30</option>
                 <option value={50}>50</option>
+                <option value={100}>100</option>
               </select>
             </label>
-            {seriesColumn && (
-              <label
-                className="row-flex muted"
-                style={{ fontSize: 12, gap: 4 }}
-              >
-                Series:
+
+            {seriesColumns.length > 0 && (
+              <label className="row-flex muted" style={{ fontSize: 12, gap: 4 }}>
+                Max Series:
                 <select
                   className="select"
-                  style={{ width: 64 }}
+                  style={{ width: 66 }}
                   value={maxSeries}
                   onChange={(e) => setMaxSeries(Number(e.target.value))}
                 >
@@ -419,6 +756,7 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                   <option value={8}>8</option>
                   <option value={12}>12</option>
                   <option value={15}>15</option>
+                  <option value={20}>20</option>
                 </select>
               </label>
             )}
@@ -427,10 +765,11 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
           <div className="row-flex" style={{ gap: 6 }}>
             <button
               className="btn btn-sm btn-primary"
-              onClick={loadPivot}
+              onClick={() => loadPivot()}
               disabled={loading}
             >
-              <RefreshCw size={13} /> {loading ? "Computing..." : "Update Pivot"}
+              <RefreshCw size={13} />{" "}
+              {loading ? "Computing..." : "Update Pivot"}
             </button>
             <button
               className="btn btn-sm"
@@ -499,9 +838,10 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
               })}
             </div>
             <div className="muted" style={{ fontSize: 11 }}>
-              Showing {data.row_labels.length}/{data.total_rows_matched} rows
-              {data.series_column
-                ? ` × ${data.series_labels.length}/${data.total_series_matched} series`
+              {data.rows_after_filter.toLocaleString()} source rows · Showing{" "}
+              {data.row_labels.length}/{data.total_rows_matched} groups
+              {data.series_columns.length > 0
+                ? ` × ${data.series_labels.length} cols`
                 : ""}
             </div>
           </div>
@@ -528,9 +868,11 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                 <div className="row-flex muted">
                   <BarChart3 size={14} color="#38bdf8" />
                   <span>
-                    {data.aggregation.toUpperCase()}(
-                    {data.value_column ?? "rows"}) by {data.row_column}
-                    {data.series_column ? ` × ${data.series_column}` : ""}
+                    {data.metric_labels.join(", ")} by{" "}
+                    {data.row_columns.join(" + ")}
+                    {data.series_columns.length > 0
+                      ? ` × ${data.series_columns.join(" + ")}`
+                      : ""}
                   </span>
                 </div>
                 <div
@@ -796,7 +1138,7 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
             </div>
           )}
 
-          {/* Synchronized 2D Pivot Table */}
+          {/* Synchronized Multi-Column Pivot Table */}
           <div className="vtable-wrap">
             <div
               className="row-flex"
@@ -809,10 +1151,13 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
               }}
             >
               <Table2 size={14} color="#38bdf8" />
-              Pivot Table ({data.row_column}
-              {data.series_column ? ` × ${data.series_column}` : ""})
+              Pivot Table ({data.row_columns.join(" + ")}
+              {data.series_columns.length > 0
+                ? ` × ${data.series_columns.join(" + ")}`
+                : ""}
+              ) — {data.metric_labels.join(", ")}
             </div>
-            <div style={{ overflowX: "auto", maxHeight: 320, overflowY: "auto" }}>
+            <div style={{ overflowX: "auto", maxHeight: 360, overflowY: "auto" }}>
               <table
                 style={{
                   width: "100%",
@@ -830,15 +1175,18 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                       top: 0,
                     }}
                   >
-                    <th
-                      style={{
-                        textAlign: "left",
-                        padding: "7px 10px",
-                        borderRight: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      {data.row_column}
-                    </th>
+                    {data.row_columns.map((rc) => (
+                      <th
+                        key={rc}
+                        style={{
+                          textAlign: "left",
+                          padding: "7px 10px",
+                          borderRight: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {rc}
+                      </th>
+                    ))}
                     {visibleSeriesIndices.map((sIdx) => (
                       <th
                         key={sIdx}
@@ -851,13 +1199,16 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                         {data.series_labels[sIdx]}
                       </th>
                     ))}
-                    <th style={{ textAlign: "right", padding: "7px 10px" }}>
-                      Total
-                    </th>
+                    {showRowTotalCol && (
+                      <th style={{ textAlign: "right", padding: "7px 10px" }}>
+                        Total
+                      </th>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
                   {data.row_labels.map((rLbl, rIdx) => {
+                    const rTuple = data.row_tuples[rIdx] ?? [rLbl];
                     const visRowTotal = visibleSeriesIndices.reduce(
                       (sum, sIdx) => sum + (data.matrix[rIdx][sIdx] ?? 0),
                       0
@@ -873,15 +1224,18 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                               : undefined,
                         }}
                       >
-                        <td
-                          style={{
-                            padding: "6px 10px",
-                            borderRight: "1px solid var(--border-subtle)",
-                            fontWeight: 600,
-                          }}
-                        >
-                          {rLbl}
-                        </td>
+                        {rTuple.map((cellVal, cIdx) => (
+                          <td
+                            key={cIdx}
+                            style={{
+                              padding: "6px 10px",
+                              borderRight: "1px solid var(--border-subtle)",
+                              fontWeight: cIdx === 0 ? 600 : 400,
+                            }}
+                          >
+                            {cellVal}
+                          </td>
+                        ))}
                         {visibleSeriesIndices.map((sIdx) => (
                           <td
                             key={sIdx}
@@ -894,16 +1248,18 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                             {formatNum(data.matrix[rIdx][sIdx] ?? 0)}
                           </td>
                         ))}
-                        <td
-                          style={{
-                            textAlign: "right",
-                            padding: "6px 10px",
-                            fontWeight: 700,
-                            color: "var(--accent)",
-                          }}
-                        >
-                          {formatNum(visRowTotal)}
-                        </td>
+                        {showRowTotalCol && (
+                          <td
+                            style={{
+                              textAlign: "right",
+                              padding: "6px 10px",
+                              fontWeight: 700,
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {formatNum(visRowTotal)}
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -917,6 +1273,7 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                     }}
                   >
                     <td
+                      colSpan={data.row_columns.length}
                       style={{
                         padding: "7px 10px",
                         borderRight: "1px solid var(--border-subtle)",
@@ -942,26 +1299,28 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                         </td>
                       );
                     })}
-                    <td
-                      style={{
-                        textAlign: "right",
-                        padding: "7px 10px",
-                        color: "var(--accent)",
-                      }}
-                    >
-                      {formatNum(
-                        visibleSeriesIndices.reduce(
-                          (grand, sIdx) =>
-                            grand +
-                            data.row_labels.reduce(
-                              (sum, _, rIdx) =>
-                                sum + (data.matrix[rIdx][sIdx] ?? 0),
-                              0
-                            ),
-                          0
-                        )
-                      )}
-                    </td>
+                    {showRowTotalCol && (
+                      <td
+                        style={{
+                          textAlign: "right",
+                          padding: "7px 10px",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {formatNum(
+                          visibleSeriesIndices.reduce(
+                            (grand, sIdx) =>
+                              grand +
+                              data.row_labels.reduce(
+                                (sum, _, rIdx) =>
+                                  sum + (data.matrix[rIdx][sIdx] ?? 0),
+                                0
+                              ),
+                            0
+                          )
+                        )}
+                      </td>
+                    )}
                   </tr>
                 </tfoot>
               </table>

@@ -953,3 +953,75 @@ fn test_single_csv_explorer_profile_duplicates_filter_and_pivot() {
     assert!((pivot.grand_total - 50.0).abs() < 1e-6);
 }
 
+#[test]
+fn test_multi_column_pivot_rows_series_metrics_and_filters() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("ops.csv");
+    fs::write(
+        &csv_path,
+        "region,category,shift,status,qty,cost\n\
+         APAC,HW,Day,PASS,10,100\n\
+         APAC,HW,Day,PASS,20,200\n\
+         APAC,HW,Night,FAIL,5,50\n\
+         APAC,SW,Day,PASS,15,150\n\
+         EMEA,HW,Day,PASS,30,300\n",
+    )
+    .unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+
+    // Multi-row (region + category) × Multi-series (shift + status) × Multi-metric (Count + SUM(qty))
+    // + Multi-filter (region=APAC, status=PASS)
+    let req = tat_csv_analyser_lib::engine::PivotQueryRequest {
+        result_id: profile.result_id.clone(),
+        row_columns: vec!["region".to_string(), "category".to_string()],
+        series_columns: vec!["shift".to_string(), "status".to_string()],
+        metrics: vec![
+            tat_csv_analyser_lib::engine::PivotMetricSpec {
+                aggregation: "count".to_string(),
+                value_column: None,
+            },
+            tat_csv_analyser_lib::engine::PivotMetricSpec {
+                aggregation: "sum".to_string(),
+                value_column: Some("qty".to_string()),
+            },
+        ],
+        filters: vec![
+            tat_csv_analyser_lib::engine::PivotFilterSpec {
+                column: "region".to_string(),
+                value: "apac".to_string(),
+                exact: true,
+            },
+            tat_csv_analyser_lib::engine::PivotFilterSpec {
+                column: "status".to_string(),
+                value: "pass".to_string(),
+                exact: false,
+            },
+        ],
+        sort_by: "total_desc".to_string(),
+        max_rows: 20,
+        max_series: 10,
+    };
+
+    let res = tat_csv_analyser_lib::engine::get_result_multi_pivot_data_impl(&req).unwrap();
+    assert_eq!(res.rows_after_filter, 3); // 2 APAC/HW/Day/PASS + 1 APAC/SW/Day/PASS
+    assert_eq!(res.row_columns, vec!["region", "category"]);
+    assert_eq!(res.series_columns, vec!["shift", "status"]);
+    assert_eq!(res.metric_labels, vec!["Count", "SUM(qty)"]);
+    assert_eq!(res.row_tuples.len(), 2);
+    assert_eq!(res.row_tuples[0], vec!["APAC", "HW"]);
+    assert_eq!(res.row_tuples[1], vec!["APAC", "SW"]);
+    assert_eq!(
+        res.series_labels,
+        vec!["Day | PASS · Count", "Day | PASS · SUM(qty)"]
+    );
+    // Row 0 (APAC | HW): Count=2, SUM(qty)=30
+    assert!((res.matrix[0][0] - 2.0).abs() < 1e-6);
+    assert!((res.matrix[0][1] - 30.0).abs() < 1e-6);
+    // Row 1 (APAC | SW): Count=1, SUM(qty)=15
+    assert!((res.matrix[1][0] - 1.0).abs() < 1e-6);
+    assert!((res.matrix[1][1] - 15.0).abs() < 1e-6);
+}
+
+
