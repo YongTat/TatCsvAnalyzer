@@ -1,15 +1,16 @@
-import React, { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import React from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   FolderSync,
   Play,
+  RefreshCw,
   XCircle,
 } from "lucide-react";
 import {
   FolderCsvEntry,
-  PrecheckReport,
+  PrecheckSnapshot,
   SessionContext,
   WorkspaceConfigPayload,
 } from "../types";
@@ -18,6 +19,12 @@ interface FileSetsAndPrecheckProps {
   workspace: WorkspaceConfigPayload | null;
   session: SessionContext;
   folderCsvs: FolderCsvEntry[];
+  snapshot: PrecheckSnapshot | null;
+  staleReasons: string[];
+  running: boolean;
+  error: string | null;
+  onRunPrecheck: () => Promise<void>;
+  onCheckChanges: () => Promise<void>;
   onOpenPrompt: () => void;
 }
 
@@ -31,39 +38,21 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   workspace,
   session,
   folderCsvs,
+  snapshot,
+  staleReasons,
+  running,
+  error,
+  onRunPrecheck,
+  onCheckChanges,
   onOpenPrompt,
 }) => {
-  const [reports, setReports] = useState<PrecheckReport[]>([]);
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const reports = snapshot?.reports ?? [];
   const assignedEntries = Object.entries(session.slot_files).filter(
     ([, path]) => path && path.trim().length > 0
   );
   const assignedPathSet = new Set(
     assignedEntries.map(([, p]) => p.toLowerCase())
   );
-
-  const handleRunPrecheck = async () => {
-    if (!session.active_file_set) {
-      onOpenPrompt();
-      return;
-    }
-    setRunning(true);
-    setError(null);
-    try {
-      const result = await invoke<PrecheckReport[]>("run_precheck", {
-        configDir: workspace?.config_dir ?? null,
-        activeFileSet: session.active_file_set,
-        slotFileMap: session.slot_files,
-      });
-      setReports(result);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setRunning(false);
-    }
-  };
 
   return (
     <div>
@@ -85,11 +74,15 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             </button>
             <button
               className="btn btn-primary"
-              onClick={handleRunPrecheck}
+              onClick={onRunPrecheck}
               disabled={running || !session.active_file_set}
             >
               <Play size={15} />
-              {running ? "Running Pre-Check..." : "Run Pre-Analysis Check"}
+              {running
+                ? "Running Pre-Check..."
+                : snapshot
+                  ? "Re-run Pre-Analysis Check"
+                  : "Run Pre-Analysis Check"}
             </button>
           </div>
         </div>
@@ -184,14 +177,64 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
 
       {error && <div className="alert alert-err">{error}</div>}
 
+      {snapshot && staleReasons.length > 0 && (
+        <div className="alert alert-warn">
+          <div
+            className="row-flex"
+            style={{ justifyContent: "space-between", marginBottom: 6 }}
+          >
+            <div className="row-flex" style={{ fontWeight: 600 }}>
+              <AlertTriangle size={15} />
+              Changes detected since last run ({snapshot.lastRunAt}) — re-run
+              recommended
+            </div>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={running}
+              onClick={onRunPrecheck}
+            >
+              <Play size={12} /> Re-run Now
+            </button>
+          </div>
+          {staleReasons.map((reason, idx) => (
+            <div key={idx} style={{ fontSize: 12 }}>
+              • {reason}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">Pre-Analysis Reports</h2>
-          {reports.length > 0 && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              {reports.filter((r) => r.passed).length} / {reports.length} passed
-            </span>
-          )}
+          <div className="row-flex">
+            <h2 className="card-title">Pre-Analysis Reports</h2>
+            {snapshot && (
+              <span
+                className={`badge ${staleReasons.length > 0 ? "badge-warn" : "badge-ok"}`}
+              >
+                <Clock size={11} />
+                Last run: {snapshot.lastRunAt}
+                {staleReasons.length === 0 ? " · Files unchanged" : " · Stale"}
+              </span>
+            )}
+          </div>
+          <div className="row-flex">
+            {snapshot && (
+              <button
+                className="btn btn-sm"
+                onClick={onCheckChanges}
+                title="Check if any assigned CSV files changed on disk"
+              >
+                <RefreshCw size={12} /> Check File Changes
+              </button>
+            )}
+            {reports.length > 0 && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                {reports.filter((r) => r.passed).length} / {reports.length}{" "}
+                passed
+              </span>
+            )}
+          </div>
         </div>
 
         {reports.length === 0 ? (
@@ -286,7 +329,8 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
               {report.sample_unmatched_keys.length > 0 && (
                 <div style={{ marginTop: 8 }}>
                   <div className="muted" style={{ fontSize: 11 }}>
-                    Sample Unmatched Left Keys ({report.sample_unmatched_keys.length}):
+                    Sample Unmatched Left Keys (
+                    {report.sample_unmatched_keys.length}):
                   </div>
                   <div className="chip-list">
                     {report.sample_unmatched_keys.map((k, idx) => (

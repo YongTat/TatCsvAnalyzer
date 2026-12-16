@@ -129,4 +129,13 @@ export interface FolderCsvEntry {
   size_bytes: number;
 }
 
+export interface PrecheckSnapshot {
+  reports: PrecheckReport[];
+  lastRunAt: string;
+  activeFileSet: string;
+  slotFiles: Record<string, string>;
+  fileFingerprints: Record<string, string>;
+  rulesSignature: string;
+}
+
 export type ActiveTab = "precheck" | "runner" | "editor" | "generator";

@@ -257,7 +257,8 @@ pub fn load_workspace_config_from_dir(config_dir: Option<&str>) -> Result<Worksp
         }
     }
 
-    validate_join_rules(&file_sets, &join_rules)?;
+    let validation_warnings = validate_join_rules(&file_sets, &join_rules)?;
+    warnings.extend(validation_warnings);
 
     Ok(WorkspaceConfigPayload {
         config_dir: dir.to_string_lossy().to_string(),
@@ -268,9 +269,13 @@ pub fn load_workspace_config_from_dir(config_dir: Option<&str>) -> Result<Worksp
     })
 }
 
-pub fn validate_join_rules(file_sets: &FileSetsConfig, rules: &[JoinRule]) -> Result<(), String> {
+pub fn validate_join_rules(
+    file_sets: &FileSetsConfig,
+    rules: &[JoinRule],
+) -> Result<Vec<String>, String> {
     let mut seen_rule_names = HashSet::new();
     let mut available_outputs = HashSet::new();
+    let mut warnings = Vec::new();
 
     for rule in rules {
         let rule_name = rule.name.trim();
@@ -286,8 +291,16 @@ pub fn validate_join_rules(file_sets: &FileSetsConfig, rules: &[JoinRule]) -> Re
         }
 
         validate_join_type(&rule.join_type, rule_name)?;
-        validate_endpoint(&rule.left, "left", rule_name, file_sets, &available_outputs)?;
-        validate_endpoint(&rule.right, "right", rule_name, file_sets, &available_outputs)?;
+        if let Some(w) =
+            validate_endpoint(&rule.left, "left", rule_name, file_sets, &available_outputs)?
+        {
+            warnings.push(w);
+        }
+        if let Some(w) =
+            validate_endpoint(&rule.right, "right", rule_name, file_sets, &available_outputs)?
+        {
+            warnings.push(w);
+        }
 
         if let Some(save_as) = &rule.save_as {
             let trimmed = save_as.trim();
@@ -302,7 +315,7 @@ pub fn validate_join_rules(file_sets: &FileSetsConfig, rules: &[JoinRule]) -> Re
         }
     }
 
-    Ok(())
+    Ok(warnings)
 }
 
 fn validate_join_type(join_type: &str, rule_name: &str) -> Result<(), String> {
@@ -321,7 +334,7 @@ fn validate_endpoint(
     rule_name: &str,
     file_sets: &FileSetsConfig,
     available_outputs: &HashSet<String>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let has_from_output = endpoint.is_from_output();
     let has_slot_ref = endpoint.file_set.is_some() || endpoint.slot.is_some();
 
@@ -340,7 +353,7 @@ fn validate_endpoint(
                 rule_name, side, output_name
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let fs_name = endpoint
@@ -366,20 +379,65 @@ fn validate_endpoint(
             )
         })?;
 
-    let fs_spec = file_sets.file_sets.get(fs_name).ok_or_else(|| {
-        format!(
-            "Rule '{}' {} endpoint references unknown file_set '{}'",
+    let Some(fs_spec) = file_sets.file_sets.get(fs_name) else {
+        return Ok(Some(format!(
+            "Rule '{}' {} endpoint references unknown file_set '{}' (edit or delete it in Rule Editor)",
             rule_name, side, fs_name
-        )
-    })?;
+        )));
+    };
 
     if !fs_spec.slots.contains_key(slot_name) {
-        return Err(format!(
-            "Rule '{}' {} endpoint references unknown slot '{}' in file_set '{}'",
+        return Ok(Some(format!(
+            "Rule '{}' {} endpoint references unknown slot '{}' in file_set '{}' (add the slot or update the rule in Rule Editor)",
             rule_name, side, slot_name, fs_name
-        ));
+        )));
     }
 
+    Ok(None)
+}
+
+/// Creates or updates a File Set inside `config/file_sets.json`.
+pub fn upsert_file_set_impl(
+    config_dir: Option<&str>,
+    file_set_name: &str,
+    description: &str,
+    slots: BTreeMap<String, SlotSpec>,
+) -> Result<(), String> {
+    let trimmed_name = file_set_name.trim();
+    if trimmed_name.is_empty() {
+        return Err("File set name cannot be empty.".to_string());
+    }
+    if slots.is_empty() {
+        return Err("Define at least one slot for the file set.".to_string());
+    }
+
+    let dir = resolve_config_dir(config_dir)?;
+    let path = dir.join("file_sets.json");
+
+    let mut cfg: FileSetsConfig = if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON in {}: {}", path.display(), e))?
+    } else {
+        FileSetsConfig {
+            version: 2,
+            file_sets: BTreeMap::new(),
+        }
+    };
+
+    cfg.file_sets.insert(
+        trimmed_name.to_string(),
+        FileSetSpec {
+            description: description.trim().to_string(),
+            slots,
+        },
+    );
+
+    let serialized = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
+    fs::write(&path, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
     Ok(())
 }
 
@@ -486,4 +544,31 @@ pub fn list_folder_csvs_impl(folder_path: &str) -> Result<Vec<FolderCsvEntry>, S
 
     csvs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(csvs)
+}
+
+/// Computes a lightweight metadata-only fingerprint (`"<mtime_ms>:<size_bytes>"`)
+/// for each file path so the UI can detect on-disk CSV edits without reading file contents.
+pub fn get_files_fingerprint_impl(paths: &[String]) -> Result<HashMap<String, String>, String> {
+    let mut result = HashMap::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let fp = match fs::metadata(path) {
+            Ok(meta) => {
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("{}:{}", mtime_ms, meta.len())
+            }
+            Err(_) => "missing".to_string(),
+        };
+        result.insert(trimmed.to_string(), fp);
+    }
+    Ok(result)
 }

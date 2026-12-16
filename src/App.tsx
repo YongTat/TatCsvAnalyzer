@@ -16,9 +16,24 @@ import { RuleGenerator } from "./pages/RuleGenerator";
 import {
   ActiveTab,
   FolderCsvEntry,
+  PrecheckReport,
+  PrecheckSnapshot,
   SessionContext,
   WorkspaceConfigPayload,
 } from "./types";
+
+function computeRulesSignature(workspace: WorkspaceConfigPayload | null): string {
+  if (!workspace) return "";
+  return JSON.stringify({
+    file_sets: workspace.file_sets,
+    join_rules: workspace.join_rules,
+  });
+}
+
+function fileBaseName(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>("precheck");
@@ -33,6 +48,15 @@ export const App: React.FC = () => {
   });
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
+
+  // Persisted Pre-Analysis state (survives tab switches)
+  const [precheckSnapshot, setPrecheckSnapshot] =
+    useState<PrecheckSnapshot | null>(null);
+  const [precheckStaleReasons, setPrecheckStaleReasons] = useState<string[]>(
+    []
+  );
+  const [precheckRunning, setPrecheckRunning] = useState<boolean>(false);
+  const [precheckError, setPrecheckError] = useState<string | null>(null);
 
   const loadConfig = useCallback(async () => {
     setConfigError(null);
@@ -69,6 +93,127 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [session.folder_path]);
+
+  const checkPrecheckStaleness = useCallback(async () => {
+    if (!precheckSnapshot) {
+      setPrecheckStaleReasons([]);
+      return;
+    }
+
+    const reasons: string[] = [];
+
+    if (session.active_file_set !== precheckSnapshot.activeFileSet) {
+      reasons.push(
+        `Active file set changed (${precheckSnapshot.activeFileSet} → ${session.active_file_set ?? "none"})`
+      );
+    }
+
+    const currentSig = computeRulesSignature(workspace);
+    if (currentSig && currentSig !== precheckSnapshot.rulesSignature) {
+      reasons.push("Config / join rules were updated");
+    }
+
+    const currentSlotJson = JSON.stringify(session.slot_files);
+    const prevSlotJson = JSON.stringify(precheckSnapshot.slotFiles);
+    if (currentSlotJson !== prevSlotJson) {
+      reasons.push("Assigned CSV slot files changed");
+    }
+
+    const trackedPaths = Array.from(
+      new Set(
+        Object.values(precheckSnapshot.slotFiles)
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0)
+      )
+    );
+
+    if (trackedPaths.length > 0) {
+      try {
+        const latest = await invoke<Record<string, string>>(
+          "get_files_fingerprint",
+          { paths: trackedPaths }
+        );
+        for (const p of trackedPaths) {
+          const prevFp = precheckSnapshot.fileFingerprints[p];
+          const currFp = latest[p];
+          if (prevFp && currFp && prevFp !== currFp) {
+            reasons.push(
+              currFp === "missing"
+                ? `File removed: ${fileBaseName(p)}`
+                : `File modified on disk: ${fileBaseName(p)}`
+            );
+          }
+        }
+      } catch {
+        // Ignore transient metadata check errors
+      }
+    }
+
+    setPrecheckStaleReasons(reasons);
+  }, [precheckSnapshot, session.active_file_set, session.slot_files, workspace]);
+
+  // Re-check for file or config changes when returning to Pre-Check tab, updating config/session, or refocusing the window
+  useEffect(() => {
+    if (activeTab === "precheck" && precheckSnapshot) {
+      checkPrecheckStaleness();
+    }
+  }, [activeTab, precheckSnapshot, workspace, session, checkPrecheckStaleness]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (precheckSnapshot) {
+        checkPrecheckStaleness();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [precheckSnapshot, checkPrecheckStaleness]);
+
+  const handleRunPrecheck = useCallback(async () => {
+    if (!session.active_file_set) {
+      setPromptOpen(true);
+      return;
+    }
+    setPrecheckRunning(true);
+    setPrecheckError(null);
+    try {
+      const assignedPaths = Array.from(
+        new Set(
+          Object.values(session.slot_files)
+            .map((p) => p.trim())
+            .filter((p) => p.length > 0)
+        )
+      );
+      const [reports, fileFingerprints] = await Promise.all([
+        invoke<PrecheckReport[]>("run_precheck", {
+          configDir: workspace?.config_dir ?? null,
+          activeFileSet: session.active_file_set,
+          slotFileMap: session.slot_files,
+        }),
+        invoke<Record<string, string>>("get_files_fingerprint", {
+          paths: assignedPaths,
+        }),
+      ]);
+
+      setPrecheckSnapshot({
+        reports,
+        lastRunAt: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+        activeFileSet: session.active_file_set,
+        slotFiles: { ...session.slot_files },
+        fileFingerprints,
+        rulesSignature: computeRulesSignature(workspace),
+      });
+      setPrecheckStaleReasons([]);
+    } catch (err) {
+      setPrecheckError(String(err));
+    } finally {
+      setPrecheckRunning(false);
+    }
+  }, [session.active_file_set, session.slot_files, workspace]);
 
   const isSessionConfigured = Boolean(
     session.active_file_set && session.folder_path
@@ -159,6 +304,12 @@ export const App: React.FC = () => {
             workspace={workspace}
             session={session}
             folderCsvs={folderCsvs}
+            snapshot={precheckSnapshot}
+            staleReasons={precheckStaleReasons}
+            running={precheckRunning}
+            error={precheckError}
+            onRunPrecheck={handleRunPrecheck}
+            onCheckChanges={checkPrecheckStaleness}
             onOpenPrompt={() => setPromptOpen(true)}
           />
         )}
@@ -195,8 +346,11 @@ export const App: React.FC = () => {
           activeTab === "generator" ||
           activeTab === "editor"
         }
+        configDir={workspace?.config_dir ?? null}
+        configError={configError}
         fileSetsConfig={workspace?.file_sets ?? null}
         initialSession={session}
+        onConfigReload={loadConfig}
         onConfirm={(nextSession) => {
           setSession(nextSession);
           setPromptOpen(false);

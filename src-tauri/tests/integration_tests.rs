@@ -431,3 +431,140 @@ fn test_list_folder_csvs_and_sql_csv_suffix_auto_slot() {
         .iter()
         .all(|r| r.name != "check_equipment_avail"));
 }
+
+#[test]
+fn test_upsert_file_set_and_stale_rule_warning() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        "equipment_info".to_string(),
+        tat_csv_analyser_lib::config::SlotSpec {
+            required_columns: vec!["eqpt_id".to_string()],
+        },
+    );
+    slots.insert(
+        "equipment_availability".to_string(),
+        tat_csv_analyser_lib::config::SlotSpec {
+            required_columns: vec![],
+        },
+    );
+
+    tat_csv_analyser_lib::config::upsert_file_set_impl(
+        tmp.path().to_str(),
+        "CustomSet",
+        "Created from folder CSVs",
+        slots,
+    )
+    .unwrap();
+
+    // Even if a stale rule references a missing file_set, file_sets.json should still load with a warning
+    let stale_rules = json!({
+        "version": 2,
+        "join_rules": [
+            {
+                "name": "stale_rule",
+                "left": { "file_set": "OldDeletedSet", "slot": "old_slot" },
+                "right": { "file_set": "CustomSet", "slot": "equipment_info" },
+                "keys": [{ "left": "id", "right": "eqpt_id" }],
+                "join_type": "left"
+            }
+        ]
+    });
+    fs::write(
+        tmp.path().join("join_rules.json"),
+        serde_json::to_string_pretty(&stale_rules).unwrap(),
+    )
+    .unwrap();
+
+    let payload = load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    assert!(payload.file_sets.file_sets.contains_key("CustomSet"));
+    assert!(payload
+        .warnings
+        .iter()
+        .any(|w| w.contains("OldDeletedSet")));
+}
+
+#[test]
+fn test_files_fingerprint_detects_edits_and_deletions() {
+    let tmp = tempdir().unwrap();
+    let f = tmp.path().join("sample.csv");
+    fs::write(&f, "id,val\n1,a\n").unwrap();
+    let p = f.to_string_lossy().to_string();
+
+    let fp1 = tat_csv_analyser_lib::config::get_files_fingerprint_impl(&[p.clone()]).unwrap();
+    let before = fp1.get(&p).unwrap().clone();
+    assert_ne!(before, "missing");
+
+    // Append a row -> size changes immediately -> fingerprint must change
+    fs::write(&f, "id,val\n1,a\n2,b\n").unwrap();
+    let fp2 = tat_csv_analyser_lib::config::get_files_fingerprint_impl(&[p.clone()]).unwrap();
+    assert_ne!(fp2.get(&p).unwrap(), &before);
+
+    // Delete file -> fingerprint reports "missing"
+    fs::remove_file(&f).unwrap();
+    let fp3 = tat_csv_analyser_lib::config::get_files_fingerprint_impl(&[p.clone()]).unwrap();
+    assert_eq!(fp3.get(&p).unwrap(), "missing");
+}
+
+#[test]
+fn test_save_rule_chain_3_tables_end_to_end() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let chain = vec![
+        json!({
+            "name": "eq_chain_step1",
+            "description": "Join equipment to availability",
+            "left": { "file_set": "Primary", "slot": "eq_info", "alias": "t1" },
+            "right": { "file_set": "Primary", "slot": "eq_avail", "alias": "t2" },
+            "keys": [{ "left": "eq_id", "right": "eq_id", "trim": true, "case_insensitive": false }],
+            "join_type": "left",
+            "save_as": "eq_chain_step1_out"
+        }),
+        json!({
+            "name": "eq_chain_step2",
+            "description": "Attach efficiency to equipment+availability",
+            "left": { "from_output": "eq_chain_step1_out", "alias": "s1" },
+            "right": { "file_set": "Primary", "slot": "eq_eff", "alias": "t3" },
+            "keys": [{ "left": "eq_id", "right": "eq_id", "trim": true, "case_insensitive": false }],
+            "join_type": "left",
+            "save_as": "eq_chain_final"
+        }),
+    ];
+
+    let saved = tat_csv_analyser_lib::sql_converter::save_rule_chain_impl(
+        tmp.path().to_str(),
+        chain,
+        "join_rules.json",
+    )
+    .unwrap();
+    assert_eq!(saved, 2);
+
+    // Execute the 3-table chain end-to-end
+    let t1 = tmp.path().join("eq_info.csv");
+    let t2 = tmp.path().join("eq_avail.csv");
+    let t3 = tmp.path().join("eq_eff.csv");
+    fs::write(&t1, "eq_id,group\nE1,G1\nE2,G2\n").unwrap();
+    fs::write(&t2, "eq_id,avail\nE1,95\nE2,98\n").unwrap();
+    fs::write(&t3, "eq_id,eff\nE1,0.88\nE2,0.92\n").unwrap();
+
+    let mut map = HashMap::new();
+    map.insert("Primary.eq_info".to_string(), t1.to_string_lossy().to_string());
+    map.insert("Primary.eq_avail".to_string(), t2.to_string_lossy().to_string());
+    map.insert("Primary.eq_eff".to_string(), t3.to_string_lossy().to_string());
+
+    let summary = execute_join_pipeline_impl(
+        tmp.path().to_str(),
+        "Primary",
+        &map,
+        &["eq_chain_step2".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(summary.steps.len(), 2);
+    assert_eq!(summary.final_row_count, 2);
+    assert!(summary.final_columns.contains(&"avail".to_string()));
+    assert!(summary.final_columns.contains(&"eff".to_string()));
+}

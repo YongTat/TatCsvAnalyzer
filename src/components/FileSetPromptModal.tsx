@@ -1,14 +1,30 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, FileSpreadsheet, ShieldCheck, X } from "lucide-react";
-import { FileSetsConfig, FolderCsvEntry, SessionContext } from "../types";
+import {
+  FileSpreadsheet,
+  FolderOpen,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import {
+  FileSetsConfig,
+  FolderCsvEntry,
+  SessionContext,
+  SlotSpec,
+} from "../types";
 
 interface FileSetPromptModalProps {
   isOpen: boolean;
   canDismiss: boolean;
+  configDir: string | null;
+  configError: string | null;
   fileSetsConfig: FileSetsConfig | null;
   initialSession: SessionContext;
+  onConfigReload: () => Promise<void>;
   onConfirm: (session: SessionContext) => void;
   onClose: () => void;
 }
@@ -22,8 +38,11 @@ function formatBytes(bytes: number): string {
 export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
   isOpen,
   canDismiss,
+  configDir,
+  configError,
   fileSetsConfig,
   initialSession,
+  onConfigReload,
   onConfirm,
   onClose,
 }) => {
@@ -43,6 +62,16 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
   );
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  // Inline "+ New File Set" creator state
+  const [creatingFileSet, setCreatingFileSet] = useState<boolean>(false);
+  const [newFsName, setNewFsName] = useState<string>("");
+  const [newFsDesc, setNewFsDesc] = useState<string>("");
+  const [csvFilter, setCsvFilter] = useState<string>("");
+  const [checkedStems, setCheckedStems] = useState<string[]>([]);
+  const [manualSlots, setManualSlots] = useState<string>("");
+  const [savingFs, setSavingFs] = useState<boolean>(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -64,9 +93,18 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
     };
   }, [folderPath, isOpen]);
 
+  const filteredFolderCsvs = useMemo(() => {
+    const q = csvFilter.trim().toLowerCase();
+    if (!q) return folderCsvs;
+    return folderCsvs.filter((f) => f.name.toLowerCase().includes(q));
+  }, [folderCsvs, csvFilter]);
+
   if (!isOpen) return null;
 
-  const activeSetName = selectedFileSet || fileSetNames[0] || "";
+  const activeSetName =
+    selectedFileSet && fileSetNames.includes(selectedFileSet)
+      ? selectedFileSet
+      : fileSetNames[0] ?? "";
   const activeSetSpec =
     fileSetsConfig && activeSetName
       ? fileSetsConfig.file_sets[activeSetName]
@@ -112,9 +150,77 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
     }
   };
 
+  const toggleCheckedStem = (stem: string) => {
+    setCheckedStems((prev) =>
+      prev.includes(stem) ? prev.filter((s) => s !== stem) : [...prev, stem]
+    );
+  };
+
+  const handleCreateFileSet = async () => {
+    const fsName = newFsName.trim();
+    if (!fsName) {
+      setError("Enter a name for the new File Set.");
+      return;
+    }
+
+    const extraSlots = manualSlots
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const allSlotNames = Array.from(new Set([...checkedStems, ...extraSlots]));
+    if (allSlotNames.length === 0) {
+      setError(
+        "Check at least one CSV from the folder or enter a slot name to create the File Set."
+      );
+      return;
+    }
+
+    const slotsPayload: Record<string, SlotSpec> = {};
+    for (const slot of allSlotNames) {
+      slotsPayload[slot] = { required_columns: [] };
+    }
+
+    setSavingFs(true);
+    setError(null);
+    setInfoMsg(null);
+    try {
+      await invoke("upsert_file_set", {
+        configDir,
+        fileSetName: fsName,
+        description: newFsDesc.trim(),
+        slots: slotsPayload,
+      });
+      await onConfigReload();
+
+      // Auto-select the newly created file set and pre-bind checked folder CSVs
+      setSelectedFileSet(fsName);
+      const nextBindings: Record<string, string> = {};
+      for (const stem of checkedStems) {
+        const match = folderCsvs.find((f) => f.stem === stem);
+        if (match) {
+          nextBindings[`${fsName}.${stem}`] = match.path;
+        }
+      }
+      setSlotFiles((prev) => ({ ...prev, ...nextBindings }));
+      setCreatingFileSet(false);
+      setNewFsName("");
+      setNewFsDesc("");
+      setCheckedStems([]);
+      setManualSlots("");
+      setCsvFilter("");
+      setInfoMsg(
+        `Created file set '${fsName}' with ${allSlotNames.length} slot(s) in config/file_sets.json.`
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSavingFs(false);
+    }
+  };
+
   const handleConfirm = () => {
     if (!activeSetName) {
-      setError("Please select an active File Set before proceeding.");
+      setError("Please select or create an active File Set before proceeding.");
       return;
     }
     if (!folderPath.trim()) {
@@ -202,7 +308,7 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-card">
+      <div className="modal-card" style={{ maxWidth: 820 }}>
         <div className="card-header">
           <div>
             <h2 className="card-title">
@@ -214,46 +320,38 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
               set, folder, and slot assignments.
             </div>
           </div>
-          {canDismiss && (
-            <button className="btn btn-sm" onClick={onClose} aria-label="Close">
-              <X size={14} />
+          <div className="row-flex">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onConfigReload}
+              title="Reload config/file_sets.json"
+            >
+              <RefreshCw size={13} /> Reload Config
             </button>
-          )}
+            {canDismiss && (
+              <button
+                className="btn btn-sm"
+                onClick={onClose}
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
         </div>
 
-        {error && <div className="alert alert-err">{error}</div>}
-
-        {fileSetNames.length === 0 && (
-          <div className="alert alert-warn">
-            No file sets are defined yet in <code>config/file_sets.json</code>.
-            Add at least one file set and slot definition to{" "}
-            <code>config/file_sets.json</code>, then reload the config.
+        {configError && (
+          <div className="alert alert-err">
+            Config load error: {configError}
           </div>
         )}
+        {error && <div className="alert alert-err">{error}</div>}
+        {infoMsg && <div className="alert alert-ok">{infoMsg}</div>}
 
         <div className="grid-2" style={{ marginBottom: 14 }}>
           <div>
-            <label className="field-label">Active File Set</label>
-            <select
-              className="select"
-              value={activeSetName}
-              onChange={(e) => setSelectedFileSet(e.target.value)}
-            >
-              {fileSetNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-            {activeSetSpec?.description && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                {activeSetSpec.description}
-              </div>
-            )}
-          </div>
-
-          <div>
-            <label className="field-label">Working Folder</label>
+            <label className="field-label">1. Working Folder</label>
             <div className="row-flex" style={{ flexWrap: "nowrap" }}>
               <input
                 className="input mono"
@@ -271,14 +369,205 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
               </button>
             </div>
           </div>
+
+          <div>
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 4 }}
+            >
+              <label className="field-label" style={{ marginBottom: 0 }}>
+                2. Active File Set
+              </label>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setCreatingFileSet((prev) => !prev);
+                  setError(null);
+                }}
+              >
+                <Plus size={12} />
+                {creatingFileSet ? "Close Creator" : "New File Set"}
+              </button>
+            </div>
+            <select
+              className="select"
+              value={activeSetName}
+              onChange={(e) => setSelectedFileSet(e.target.value)}
+            >
+              {fileSetNames.length === 0 && (
+                <option value="">-- No file sets loaded --</option>
+              )}
+              {fileSetNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            {activeSetSpec?.description && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                {activeSetSpec.description}
+              </div>
+            )}
+          </div>
         </div>
 
-        {folderCsvs.length > 0 && (
+        {/* Inline New File Set Creator */}
+        {creatingFileSet && (
+          <div
+            className="report-card"
+            style={{
+              marginBottom: 16,
+              borderColor: "rgba(56, 189, 248, 0.5)",
+              background: "rgba(56, 189, 248, 0.06)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 10 }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 13 }}>
+                Create New File Set in <code>config/file_sets.json</code>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={savingFs}
+                onClick={handleCreateFileSet}
+              >
+                <Save size={13} />
+                {savingFs ? "Saving..." : "Save File Set"}
+              </button>
+            </div>
+
+            <div className="grid-2" style={{ marginBottom: 10 }}>
+              <div>
+                <label className="field-label">File Set Name</label>
+                <input
+                  className="input"
+                  value={newFsName}
+                  onChange={(e) => setNewFsName(e.target.value)}
+                  placeholder="e.g. Static, CapacityRun, Daily"
+                />
+              </div>
+              <div>
+                <label className="field-label">Description (optional)</label>
+                <input
+                  className="input"
+                  value={newFsDesc}
+                  onChange={(e) => setNewFsDesc(e.target.value)}
+                  placeholder="Short description of this file set"
+                />
+              </div>
+            </div>
+
+            {folderCsvs.length > 0 && (
+              <div style={{ marginBottom: 10 }}>
+                <div
+                  className="row-flex"
+                  style={{ justifyContent: "space-between", marginBottom: 6 }}
+                >
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    Pick CSVs from Working Folder as Slots ({checkedStems.length}{" "}
+                    selected)
+                  </label>
+                  <div className="row-flex" style={{ gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ width: 180, padding: "4px 8px", fontSize: 12 }}
+                      value={csvFilter}
+                      onChange={(e) => setCsvFilter(e.target.value)}
+                      placeholder="Filter CSVs..."
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        setCheckedStems(filteredFolderCsvs.map((f) => f.stem))
+                      }
+                    >
+                      Select Shown
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setCheckedStems([])}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div
+                  style={{
+                    maxHeight: 170,
+                    overflowY: "auto",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    padding: 8,
+                    background: "var(--bg)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 8,
+                  }}
+                >
+                  {filteredFolderCsvs.map((f) => {
+                    const checked = checkedStems.includes(f.stem);
+                    return (
+                      <label
+                        key={f.path}
+                        className="chip"
+                        style={{
+                          cursor: "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          border: checked
+                            ? "1px solid var(--accent)"
+                            : "1px solid transparent",
+                          background: checked
+                            ? "rgba(56, 189, 248, 0.16)"
+                            : undefined,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleCheckedStem(f.stem)}
+                        />
+                        {f.name}{" "}
+                        <span className="muted">
+                          ({formatBytes(f.size_bytes)})
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="field-label">
+                Additional Slot Names (optional, comma-separated)
+              </label>
+              <input
+                className="input mono"
+                value={manualSlots}
+                onChange={(e) => setManualSlots(e.target.value)}
+                placeholder="e.g. equipment_info, equipment_availability"
+              />
+            </div>
+          </div>
+        )}
+
+        {!creatingFileSet && folderCsvs.length > 0 && (
           <div className="report-card" style={{ marginBottom: 14 }}>
             <div className="field-label">
               CSV Files in Selected Folder ({folderCsvs.length}) — reference only
             </div>
-            <div className="chip-list">
+            <div
+              className="chip-list"
+              style={{ maxHeight: 120, overflowY: "auto" }}
+            >
               {folderCsvs.map((f) => (
                 <span key={f.path} className="chip" title={f.path}>
                   {f.name}{" "}

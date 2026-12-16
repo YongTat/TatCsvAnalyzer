@@ -4,7 +4,8 @@ pub mod precheck;
 pub mod sql_converter;
 
 use config::{
-    list_folder_csvs_impl, load_workspace_config_from_dir, FolderCsvEntry, WorkspaceConfigPayload,
+    get_files_fingerprint_impl, list_folder_csvs_impl, load_workspace_config_from_dir,
+    upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
 };
 use engine::{
     cache_csv_to_parquet_impl, execute_join_pipeline_impl, export_result_impl,
@@ -13,15 +14,36 @@ use engine::{
 use precheck::{run_precheck_impl, PrecheckReport};
 use sql_converter::{
     delete_join_rule_impl, generate_rule_from_sql_impl, save_generated_rule_impl,
-    upsert_join_rule_impl, DraftJoinRule,
+    save_rule_chain_impl, upsert_join_rule_impl, DraftJoinRule,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[tauri::command]
+async fn get_files_fingerprint(paths: Vec<String>) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || get_files_fingerprint_impl(&paths))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
 
 #[tauri::command]
 async fn list_folder_csvs(folder_path: String) -> Result<Vec<FolderCsvEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || list_folder_csvs_impl(&folder_path))
         .await
         .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn upsert_file_set(
+    config_dir: Option<String>,
+    file_set_name: String,
+    description: String,
+    slots: BTreeMap<String, SlotSpec>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        upsert_file_set_impl(config_dir.as_deref(), &file_set_name, &description, slots)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -148,13 +170,28 @@ async fn delete_join_rule(config_dir: Option<String>, rule_name: String) -> Resu
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn save_rule_chain(
+    config_dir: Option<String>,
+    rules_json: Vec<serde_json::Value>,
+    target_file: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_rule_chain_impl(config_dir.as_deref(), rules_json, &target_file)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            get_files_fingerprint,
             list_folder_csvs,
+            upsert_file_set,
             load_workspace_config,
             run_precheck,
             cache_csv_to_parquet,
@@ -164,7 +201,8 @@ pub fn run() {
             generate_rule_from_sql,
             save_generated_rule,
             upsert_join_rule,
-            delete_join_rule
+            delete_join_rule,
+            save_rule_chain
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatCsvAnalyser");

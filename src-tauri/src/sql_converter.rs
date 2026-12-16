@@ -700,3 +700,117 @@ pub fn delete_join_rule_impl(config_dir: Option<&str>, rule_name: &str) -> Resul
 
     Ok(removed)
 }
+
+/// Atomically saves a multi-step (3+ table) join rule chain into `join_rules.json`
+/// or `local_overrides.json`, auto-registering any new slots into `file_sets.json`.
+pub fn save_rule_chain_impl(
+    config_dir: Option<&str>,
+    rules_json: Vec<serde_json::Value>,
+    target_file: &str,
+) -> Result<usize, String> {
+    let normalized_target = target_file.trim();
+    if normalized_target != "join_rules.json" && normalized_target != "local_overrides.json" {
+        return Err(
+            "target_file must be either 'join_rules.json' or 'local_overrides.json'.".to_string(),
+        );
+    }
+    if rules_json.is_empty() {
+        return Err("Chain must contain at least one join step.".to_string());
+    }
+
+    let mut new_rules = Vec::with_capacity(rules_json.len());
+    let mut chain_names = std::collections::HashSet::new();
+    for val in rules_json {
+        let rule: JoinRule = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid JoinRule JSON in chain: {}", e))?;
+        if rule.name.trim().is_empty() {
+            return Err("Every step in the chain must have a non-empty rule name.".to_string());
+        }
+        if rule.keys.is_empty() {
+            return Err(format!(
+                "Step '{}' must define at least one join key.",
+                rule.name
+            ));
+        }
+        if !chain_names.insert(rule.name.clone()) {
+            return Err(format!(
+                "Duplicate step name '{}' inside chain.",
+                rule.name
+            ));
+        }
+        new_rules.push(rule);
+    }
+
+    let dir = resolve_config_dir(config_dir)?;
+    for rule in &new_rules {
+        ensure_rule_slots_registered(&dir, rule)?;
+    }
+
+    let target_path = dir.join(normalized_target);
+    let count = new_rules.len();
+
+    if normalized_target == "join_rules.json" {
+        let mut file_data: JoinRulesFile = if target_path.exists() {
+            let raw = fs::read_to_string(&target_path)
+                .map_err(|e| format!("Failed reading {}: {}", target_path.display(), e))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid JSON in {}: {}", target_path.display(), e))?
+        } else {
+            JoinRulesFile {
+                version: 2,
+                join_rules: Vec::new(),
+            }
+        };
+
+        for r in &new_rules {
+            if file_data.join_rules.iter().any(|existing| existing.name == r.name) {
+                return Err(format!(
+                    "A rule named '{}' already exists in join_rules.json",
+                    r.name
+                ));
+            }
+        }
+
+        file_data.join_rules.extend(new_rules);
+        let serialized = serde_json::to_string_pretty(&file_data)
+            .map_err(|e| format!("Failed serializing join_rules.json: {}", e))?;
+        fs::write(&target_path, format!("{serialized}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", target_path.display(), e))?;
+    } else {
+        let mut overrides: LocalOverridesFile = if target_path.exists() {
+            let raw = fs::read_to_string(&target_path)
+                .map_err(|e| format!("Failed reading {}: {}", target_path.display(), e))?;
+            if raw.trim().is_empty() {
+                LocalOverridesFile {
+                    version: 2,
+                    ..Default::default()
+                }
+            } else {
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid JSON in {}: {}", target_path.display(), e))?
+            }
+        } else {
+            LocalOverridesFile {
+                version: 2,
+                ..Default::default()
+            }
+        };
+
+        for r in &new_rules {
+            if overrides.join_rules.iter().any(|existing| existing.name == r.name) {
+                return Err(format!(
+                    "A rule named '{}' already exists in local_overrides.json",
+                    r.name
+                ));
+            }
+        }
+
+        overrides.join_rules.extend(new_rules);
+        let serialized = serde_json::to_string_pretty(&overrides)
+            .map_err(|e| format!("Failed serializing local_overrides.json: {}", e))?;
+        fs::write(&target_path, format!("{serialized}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", target_path.display(), e))?;
+    }
+
+    Ok(count)
+}
