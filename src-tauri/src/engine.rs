@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,11 +64,13 @@ fn sanitize_key(raw: &str) -> String {
 }
 
 fn next_result_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{}_{}", sanitize_key(prefix), ts)
+    format!("{}_{}_{}", sanitize_key(prefix), ts, seq)
 }
 
 fn results_dir() -> Result<PathBuf, String> {
@@ -86,6 +89,7 @@ pub fn cache_csv_to_parquet_impl(csv_path: &str, cache_key: &str) -> Result<Stri
 
     let cache_dir = resolve_cache_dir()?;
     let target_path = cache_dir.join(format!("{}.parquet", sanitize_key(cache_key)));
+    let tmp_path = cache_dir.join(format!("{}.tmp.parquet", next_result_id(cache_key)));
 
     let mut df = LazyCsvReader::new(src)
         .with_has_header(true)
@@ -95,11 +99,21 @@ pub fn cache_csv_to_parquet_impl(csv_path: &str, cache_key: &str) -> Result<Stri
         .collect()
         .map_err(|e| format!("Failed to read CSV {}: {}", csv_path, e))?;
 
-    let file = File::create(&target_path)
-        .map_err(|e| format!("Failed to create parquet {}: {}", target_path.display(), e))?;
-    ParquetWriter::new(file)
-        .finish(&mut df)
-        .map_err(|e| format!("Failed to write parquet {}: {}", target_path.display(), e))?;
+    {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create parquet {}: {}", tmp_path.display(), e))?;
+        ParquetWriter::new(file)
+            .finish(&mut df)
+            .map_err(|e| format!("Failed to write parquet {}: {}", tmp_path.display(), e))?;
+    }
+
+    if let Err(_) = fs::rename(&tmp_path, &target_path) {
+        // On Windows, rename fails if target exists; remove then rename (or return tmp_path if locked)
+        let _ = fs::remove_file(&target_path);
+        if fs::rename(&tmp_path, &target_path).is_err() {
+            return Ok(tmp_path.to_string_lossy().to_string());
+        }
+    }
 
     Ok(target_path.to_string_lossy().to_string())
 }
