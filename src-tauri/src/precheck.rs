@@ -260,7 +260,8 @@ fn check_single_rule(
 
             let mut seen = HashSet::new();
             for col_name in expected_left {
-                if seen.insert(col_name.clone()) && !lh.contains(&col_name) {
+                let exists = lh.iter().any(|h| h.eq_ignore_ascii_case(&col_name));
+                if seen.insert(col_name.clone()) && !exists {
                     missing_left_columns.push(col_name);
                 }
             }
@@ -281,7 +282,8 @@ fn check_single_rule(
 
             let mut seen = HashSet::new();
             for col_name in expected_right {
-                if seen.insert(col_name.clone()) && !rh.contains(&col_name) {
+                let exists = rh.iter().any(|h| h.eq_ignore_ascii_case(&col_name));
+                if seen.insert(col_name.clone()) && !exists {
                     missing_right_columns.push(col_name);
                 }
             }
@@ -318,18 +320,34 @@ fn check_single_rule(
     if can_scan_keys {
         let l_path = left_path.as_ref().unwrap();
         let r_path = right_path.as_ref().unwrap();
+        let lh = left_headers.as_ref().unwrap();
+        let rh = right_headers.as_ref().unwrap();
 
         let left_key_exprs: Vec<Expr> = rule
             .keys
             .iter()
             .enumerate()
-            .map(|(i, k)| normalized_key_expr(&k.left, k, &format!("__tat_k_{i}")))
+            .map(|(i, k)| {
+                let actual = lh
+                    .iter()
+                    .find(|h| h.eq_ignore_ascii_case(&k.left))
+                    .map(String::as_str)
+                    .unwrap_or(&k.left);
+                normalized_key_expr(actual, k, &format!("__tat_k_{i}"))
+            })
             .collect();
         let right_key_exprs: Vec<Expr> = rule
             .keys
             .iter()
             .enumerate()
-            .map(|(i, k)| normalized_key_expr(&k.right, k, &format!("__tat_k_{i}")))
+            .map(|(i, k)| {
+                let actual = rh
+                    .iter()
+                    .find(|h| h.eq_ignore_ascii_case(&k.right))
+                    .map(String::as_str)
+                    .unwrap_or(&k.right);
+                normalized_key_expr(actual, k, &format!("__tat_k_{i}"))
+            })
             .collect();
         let key_col_names: Vec<String> = (0..rule.keys.len())
             .map(|i| format!("__tat_k_{i}"))

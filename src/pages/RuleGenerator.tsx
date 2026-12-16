@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowRight,
   Code2,
+  Columns3,
   Copy,
   GitBranch,
   Plus,
@@ -69,6 +70,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   );
   const preferredFs = activeFileSet || fileSetNames[0] || "";
 
+  const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sql, setSql] = useState<string>(SAMPLE_SQL);
   const [dialect, setDialect] = useState<"oracle" | "generic">("oracle");
   const [parsing, setParsing] = useState(false);
@@ -76,6 +78,15 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+
+  // Column Helper state (header-only reads, cached by file path)
+  const [inspectedCsv, setInspectedCsv] = useState<FolderCsvEntry | null>(null);
+  const [headersByPath, setHeadersByPath] = useState<Record<string, string[]>>(
+    {}
+  );
+  const [loadingHeaders, setLoadingHeaders] = useState<boolean>(false);
+  const [colFilter, setColFilter] = useState<string>("");
+  const [colAliasPrefix, setColAliasPrefix] = useState<string>("");
 
   const [steps, setSteps] = useState<EditableSqlStep[]>([
     {
@@ -96,6 +107,93 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     },
   ]);
   const [activeStepIdx, setActiveStepIdx] = useState<number>(0);
+
+  const ensureHeadersLoaded = async (entry: FolderCsvEntry) => {
+    if (headersByPath[entry.path]) return;
+    setLoadingHeaders(true);
+    try {
+      const cols = await invoke<string[]>("get_csv_headers", {
+        filePath: entry.path,
+      });
+      setHeadersByPath((prev) => ({ ...prev, [entry.path]: cols }));
+    } catch (err) {
+      setError(`Failed reading headers from ${entry.name}: ${String(err)}`);
+    } finally {
+      setLoadingHeaders(false);
+    }
+  };
+
+  const handleInspectCsv = async (entry: FolderCsvEntry) => {
+    setInspectedCsv(entry);
+    setColFilter("");
+    await ensureHeadersLoaded(entry);
+  };
+
+  const insertIntoSql = (snippet: string) => {
+    const el = sqlTextareaRef.current;
+    if (!el) {
+      setSql((prev) => (prev ? `${prev} ${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? sql.length;
+    const end = el.selectionEnd ?? sql.length;
+    const next = sql.slice(0, start) + snippet + sql.slice(end);
+    setSql(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + snippet.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const currentStep = steps[activeStepIdx] ?? steps[0];
+
+  // Auto-load headers for current step's left & right slots to power Join Key autocomplete
+  useEffect(() => {
+    const matchLeft = folderCsvs.find(
+      (f) => f.stem.toLowerCase() === currentStep.left_slot.trim().toLowerCase()
+    );
+    const matchRight = folderCsvs.find(
+      (f) =>
+        f.stem.toLowerCase() === currentStep.right_slot.trim().toLowerCase()
+    );
+    if (matchLeft && !headersByPath[matchLeft.path]) {
+      invoke<string[]>("get_csv_headers", { filePath: matchLeft.path })
+        .then((cols) =>
+          setHeadersByPath((prev) => ({ ...prev, [matchLeft.path]: cols }))
+        )
+        .catch(() => {});
+    }
+    if (matchRight && !headersByPath[matchRight.path]) {
+      invoke<string[]>("get_csv_headers", { filePath: matchRight.path })
+        .then((cols) =>
+          setHeadersByPath((prev) => ({ ...prev, [matchRight.path]: cols }))
+        )
+        .catch(() => {});
+    }
+  }, [currentStep.left_slot, currentStep.right_slot, folderCsvs, headersByPath]);
+
+  const leftSlotColumns = useMemo(() => {
+    const match = folderCsvs.find(
+      (f) => f.stem.toLowerCase() === currentStep.left_slot.trim().toLowerCase()
+    );
+    return match ? headersByPath[match.path] ?? [] : [];
+  }, [folderCsvs, currentStep.left_slot, headersByPath]);
+
+  const rightSlotColumns = useMemo(() => {
+    const match = folderCsvs.find(
+      (f) =>
+        f.stem.toLowerCase() === currentStep.right_slot.trim().toLowerCase()
+    );
+    return match ? headersByPath[match.path] ?? [] : [];
+  }, [folderCsvs, currentStep.right_slot, headersByPath]);
+
+  const inspectedColumns = useMemo(() => {
+    if (!inspectedCsv) return [];
+    const cols = headersByPath[inspectedCsv.path] ?? [];
+    const q = colFilter.trim().toLowerCase();
+    return q ? cols.filter((c) => c.toLowerCase().includes(q)) : cols;
+  }, [inspectedCsv, headersByPath, colFilter]);
 
   const generatedRules: JoinRule[] = useMemo(
     () =>
@@ -147,8 +245,6 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
       ),
     [generatedRules, isMultiStep]
   );
-
-  const currentStep = steps[activeStepIdx] ?? steps[0];
 
   const updateCurrentStep = (patch: Partial<EditableSqlStep>) => {
     setSteps((prev) =>
@@ -314,37 +410,124 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         {folderCsvs.length > 0 && (
           <div style={{ marginBottom: 10 }}>
             <div className="field-label">
-              CSV Files in Working Folder ({folderCsvs.length}) — click to copy
-              table name
+              CSV Files in Working Folder ({folderCsvs.length}) — click any file
+              to inspect its columns
             </div>
             <div
               className="chip-list"
               style={{ maxHeight: 96, overflowY: "auto" }}
             >
-              {folderCsvs.map((f) => (
+              {folderCsvs.map((f) => {
+                const isInspected = inspectedCsv?.path === f.path;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    className="chip"
+                    style={{
+                      border: isInspected
+                        ? "1px solid var(--accent)"
+                        : "1px solid var(--border)",
+                      background: isInspected
+                        ? "rgba(56, 189, 248, 0.18)"
+                        : undefined,
+                      color: "var(--text)",
+                      cursor: "pointer",
+                    }}
+                    title={`Inspect columns in ${f.name}`}
+                    onClick={() => handleInspectCsv(f)}
+                  >
+                    {f.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Interactive Column Helper Panel (header-only read) */}
+        {inspectedCsv && (
+          <div
+            className="report-card"
+            style={{
+              marginBottom: 10,
+              borderColor: "rgba(56, 189, 248, 0.45)",
+              background: "rgba(56, 189, 248, 0.06)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 8 }}
+            >
+              <div className="row-flex" style={{ gap: 8 }}>
+                <Columns3 size={14} color="#38bdf8" />
+                <strong className="mono" style={{ fontSize: 12 }}>
+                  {inspectedCsv.name}
+                </strong>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  (
+                  {loadingHeaders && !headersByPath[inspectedCsv.path]
+                    ? "reading header..."
+                    : `${(headersByPath[inspectedCsv.path] ?? []).length} columns`}
+                  )
+                </span>
                 <button
-                  key={f.path}
                   type="button"
-                  className="chip"
-                  style={{
-                    border: "1px solid var(--border)",
-                    color: "var(--text)",
-                    cursor: "pointer",
-                  }}
-                  title={`Click to copy '${f.stem}' (${f.path})`}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(f.stem).catch(() => {});
-                    setStatusMsg(`Copied table name '${f.stem}' to clipboard.`);
-                  }}
+                  className="btn btn-sm"
+                  onClick={() => insertIntoSql(inspectedCsv.stem)}
                 >
-                  {f.name}
+                  Insert Table
                 </button>
-              ))}
+              </div>
+              <div className="row-flex" style={{ gap: 6 }}>
+                <input
+                  className="input mono"
+                  style={{ width: 95, padding: "4px 8px", fontSize: 12 }}
+                  value={colAliasPrefix}
+                  onChange={(e) => setColAliasPrefix(e.target.value)}
+                  placeholder="alias (t1)"
+                  title="Optional table alias prefix when clicking a column (e.g. t1 -> t1.col)"
+                />
+                <input
+                  className="input"
+                  style={{ width: 160, padding: "4px 8px", fontSize: 12 }}
+                  value={colFilter}
+                  onChange={(e) => setColFilter(e.target.value)}
+                  placeholder="Filter columns..."
+                />
+              </div>
+            </div>
+
+            <div
+              className="chip-list"
+              style={{ maxHeight: 110, overflowY: "auto" }}
+            >
+              {inspectedColumns.map((colName) => {
+                const prefix = colAliasPrefix.trim();
+                const token = prefix ? `${prefix}.${colName}` : colName;
+                return (
+                  <button
+                    key={colName}
+                    type="button"
+                    className="chip"
+                    style={{
+                      border: "1px solid var(--border)",
+                      color: "var(--text)",
+                      cursor: "pointer",
+                    }}
+                    title={`Click to insert '${token}' into SQL`}
+                    onClick={() => insertIntoSql(token)}
+                  >
+                    {colName}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
 
         <textarea
+          ref={sqlTextareaRef}
           className="textarea"
           rows={7}
           value={sql}
@@ -592,6 +775,16 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               <option key={n} value={n} />
             ))}
           </datalist>
+          <datalist id="sql-left-cols">
+            {leftSlotColumns.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
+          <datalist id="sql-right-cols">
+            {rightSlotColumns.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
 
           <div style={{ marginBottom: 12 }}>
             <div
@@ -613,6 +806,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               >
                 <input
                   className="input mono"
+                  list="sql-left-cols"
                   value={k.left}
                   placeholder="left_col"
                   onChange={(e) => updateKey(idx, { left: e.target.value })}
@@ -620,6 +814,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
                 <span>=</span>
                 <input
                   className="input mono"
+                  list="sql-right-cols"
                   value={k.right}
                   placeholder="right_col"
                   onChange={(e) => updateKey(idx, { right: e.target.value })}

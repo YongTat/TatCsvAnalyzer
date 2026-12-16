@@ -758,3 +758,43 @@ fn test_result_chart_aggregations() {
     let total_binned: f64 = hist.points.iter().map(|p| p.value).sum();
     assert!((total_binned - 4.0).abs() < 1e-6);
 }
+
+#[test]
+fn test_case_insensitive_headers_and_available_columns_error() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    // Uppercase CSV headers (`ORDER_ID`, `REGION`) matched by lowercase rule keys (`order_id`, `region`)
+    let data_dir = tmp.path().join("upper_csvs");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("orders.csv"),
+        "ORDER_ID,BATCH_ID,ITEM_ID,AMOUNT\nO1,B1,I1,100\n",
+    )
+    .unwrap();
+    fs::write(data_dir.join("order_meta.csv"), "ORDER_ID,REGION\nO1,APAC\n").unwrap();
+
+    let summary = tat_csv_analyser_lib::engine::execute_join_pipeline_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &HashMap::new(),
+        &["step1_orders_with_meta".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(summary.final_row_count, 1);
+
+    // Truly missing column should return clear "Available columns: [...]" error
+    fs::write(data_dir.join("orders.csv"), "WRONG_COL,BATCH_ID\nO1,B1\n").unwrap();
+    let err = tat_csv_analyser_lib::engine::execute_join_pipeline_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &HashMap::new(),
+        &["step1_orders_with_meta".to_string()],
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("Available columns: [WRONG_COL, BATCH_ID]"));
+}

@@ -5,7 +5,7 @@ pub mod sql_converter;
 
 use config::{
     get_files_fingerprint_impl, list_folder_csvs_impl, load_workspace_config_from_dir,
-    upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
+    read_csv_headers, upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
 };
 use engine::{
     cache_csv_to_parquet_impl, execute_join_pipeline_with_folder_impl, export_result_impl,
@@ -19,6 +19,13 @@ use sql_converter::{
     upsert_join_rule_impl, DraftJoinChain, DraftJoinRule,
 };
 use std::collections::{BTreeMap, HashMap};
+
+#[tauri::command]
+async fn get_csv_headers(file_path: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_csv_headers(std::path::Path::new(&file_path)))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
 
 #[tauri::command]
 async fn get_files_fingerprint(paths: Vec<String>) -> Result<HashMap<String, String>, String> {
@@ -251,6 +258,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            get_csv_headers,
             get_files_fingerprint,
             list_folder_csvs,
             upsert_file_set,

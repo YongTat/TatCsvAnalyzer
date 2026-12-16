@@ -620,3 +620,26 @@ pub fn get_files_fingerprint_impl(paths: &[String]) -> Result<HashMap<String, St
     }
     Ok(result)
 }
+
+/// Resolves a requested column name against available CSV/schema columns:
+/// exact match first, then case-insensitive match. Returns a clear error listing
+/// available columns if not found.
+pub fn resolve_column_name(
+    available: &[String],
+    requested: &str,
+    context: &str,
+) -> Result<String, String> {
+    let trimmed = requested.trim();
+    if let Some(exact) = available.iter().find(|c| c.as_str() == trimmed) {
+        return Ok(exact.clone());
+    }
+    if let Some(ci) = available.iter().find(|c| c.eq_ignore_ascii_case(trimmed)) {
+        return Ok(ci.clone());
+    }
+    Err(format!(
+        "{}: column '{}' not found. Available columns: [{}]",
+        context,
+        trimmed,
+        available.join(", ")
+    ))
+}

@@ -1,6 +1,6 @@
 use crate::config::{
-    load_workspace_config_from_dir, resolve_cache_dir, resolve_slot_file_path_with_folder,
-    JoinEndpoint, JoinRule,
+    load_workspace_config_from_dir, resolve_cache_dir, resolve_column_name,
+    resolve_slot_file_path_with_folder, JoinEndpoint, JoinRule,
 };
 use crate::precheck::normalized_key_expr;
 use polars::prelude::*;
@@ -269,14 +269,14 @@ pub fn execute_join_pipeline_with_folder_impl(
 
     for rule in rules_to_run {
         let start = std::time::Instant::now();
-        let left_lf = load_endpoint_lazy(
+        let mut left_lf = load_endpoint_lazy(
             &rule.left,
             folder_path,
             slot_file_map,
             &intermediates,
             use_parquet_cache,
         )?;
-        let right_lf = load_endpoint_lazy(
+        let mut right_lf = load_endpoint_lazy(
             &rule.right,
             folder_path,
             slot_file_map,
@@ -284,44 +284,54 @@ pub fn execute_join_pipeline_with_folder_impl(
             use_parquet_cache,
         )?;
 
-        let left_key_exprs: Vec<Expr> = rule
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| normalized_key_expr(&k.left, k, &format!("__tat_k_{i}")))
+        let left_raw_schema = left_lf
+            .collect_schema()
+            .map_err(|e| format!("Failed reading left schema for '{}': {}", rule.name, e))?;
+        let right_raw_schema = right_lf
+            .collect_schema()
+            .map_err(|e| format!("Failed reading right schema for '{}': {}", rule.name, e))?;
+
+        let left_avail: Vec<String> = left_raw_schema
+            .iter_names()
+            .map(|s| s.to_string())
             .collect();
-        let right_key_exprs: Vec<Expr> = rule
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| normalized_key_expr(&k.right, k, &format!("__tat_k_{i}")))
+        let right_avail: Vec<String> = right_raw_schema
+            .iter_names()
+            .map(|s| s.to_string())
             .collect();
+
+        let left_ctx = format!("Rule '{}' (left)", rule.name);
+        let right_ctx = format!("Rule '{}' (right)", rule.name);
+
+        let mut left_key_exprs: Vec<Expr> = Vec::with_capacity(rule.keys.len());
+        let mut right_key_exprs: Vec<Expr> = Vec::with_capacity(rule.keys.len());
+        for (i, k) in rule.keys.iter().enumerate() {
+            let resolved_l = resolve_column_name(&left_avail, &k.left, &left_ctx)?;
+            let resolved_r = resolve_column_name(&right_avail, &k.right, &right_ctx)?;
+            left_key_exprs.push(normalized_key_expr(&resolved_l, k, &format!("__tat_k_{i}")));
+            right_key_exprs.push(normalized_key_expr(&resolved_r, k, &format!("__tat_k_{i}")));
+        }
+
         let temp_key_names: Vec<String> = (0..rule.keys.len())
             .map(|i| format!("__tat_k_{i}"))
             .collect();
         let temp_key_exprs: Vec<Expr> = temp_key_names.iter().map(|n| col(n)).collect();
 
-        // Prefix left and right non-key columns if select_columns is specified, or handle collisions cleanly.
         let mut left_prepared = left_lf.with_columns(&left_key_exprs);
         let mut right_prepared = right_lf.with_columns(&right_key_exprs);
 
-        let left_schema = left_prepared
-            .collect_schema()
-            .map_err(|e| format!("Failed resolving left schema for '{}': {}", rule.name, e))?;
-        let right_schema = right_prepared
-            .collect_schema()
-            .map_err(|e| format!("Failed resolving right schema for '{}': {}", rule.name, e))?;
+        let left_existing: HashSet<String> = left_avail.iter().cloned().collect();
 
-        let left_existing: HashSet<String> =
-            left_schema.iter_names().map(|s| s.to_string()).collect();
-
-        // When select_columns is specified, narrow inputs before joining to minimize memory!
+        // Resolve left select_columns case-insensitively
+        let mut resolved_left_select: Vec<String> = Vec::new();
         if !rule.select_columns.left.is_empty() {
             let mut keep_left: Vec<Expr> = Vec::new();
             let mut seen = HashSet::new();
             for c in &rule.select_columns.left {
-                if seen.insert(c.clone()) {
-                    keep_left.push(col(c));
+                let actual = resolve_column_name(&left_avail, c, &left_ctx)?;
+                if seen.insert(actual.clone()) {
+                    keep_left.push(col(&actual));
+                    resolved_left_select.push(actual);
                 }
             }
             for k in &temp_key_names {
@@ -340,19 +350,20 @@ pub fn execute_join_pipeline_with_folder_impl(
             let mut keep_right: Vec<Expr> = Vec::new();
             let mut seen = HashSet::new();
             for c in &rule.select_columns.right {
-                if seen.insert(c.clone()) {
-                    let target_name = if left_existing.contains(c)
-                        && (rule.select_columns.left.is_empty()
-                            || rule.select_columns.left.contains(c))
+                let actual = resolve_column_name(&right_avail, c, &right_ctx)?;
+                if seen.insert(actual.clone()) {
+                    let target_name = if left_existing.contains(&actual)
+                        && (resolved_left_select.is_empty()
+                            || resolved_left_select.contains(&actual))
                     {
-                        format!("{c}_right")
+                        format!("{actual}_right")
                     } else {
-                        c.clone()
+                        actual.clone()
                     };
-                    if target_name != *c {
-                        keep_right.push(col(c).alias(&target_name));
+                    if target_name != actual {
+                        keep_right.push(col(&actual).alias(&target_name));
                     } else {
-                        keep_right.push(col(c));
+                        keep_right.push(col(&actual));
                     }
                     right_selected_names.push(target_name);
                 }
@@ -366,18 +377,18 @@ pub fn execute_join_pipeline_with_folder_impl(
         } else if !is_semi_or_anti {
             // Keep all right columns, renaming collisions with `_right`
             let mut keep_right: Vec<Expr> = Vec::new();
-            for name in right_schema.iter_names() {
-                let s = name.to_string();
-                if temp_key_names.contains(&s) {
-                    keep_right.push(col(&s));
-                } else if left_existing.contains(&s) {
+            for s in &right_avail {
+                if left_existing.contains(s) {
                     let aliased = format!("{s}_right");
-                    keep_right.push(col(&s).alias(&aliased));
+                    keep_right.push(col(s).alias(&aliased));
                     right_selected_names.push(aliased);
                 } else {
-                    keep_right.push(col(&s));
-                    right_selected_names.push(s);
+                    keep_right.push(col(s));
+                    right_selected_names.push(s.clone());
                 }
+            }
+            for k in &temp_key_names {
+                keep_right.push(col(k));
             }
             right_prepared = right_prepared.select(keep_right);
         }
@@ -391,8 +402,8 @@ pub fn execute_join_pipeline_with_folder_impl(
 
         // Drop temporary join key columns and preserve requested column order
         let mut final_cols: Vec<Expr> = Vec::new();
-        if !rule.select_columns.left.is_empty() || !rule.select_columns.right.is_empty() {
-            for c in &rule.select_columns.left {
+        if !resolved_left_select.is_empty() || !rule.select_columns.right.is_empty() {
+            for c in &resolved_left_select {
                 final_cols.push(col(c));
             }
             if !is_semi_or_anti {

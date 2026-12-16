@@ -2,10 +2,13 @@ import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FolderSync,
   Play,
   RefreshCw,
+  Search,
   XCircle,
 } from "lucide-react";
 import {
@@ -35,6 +38,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function baseName(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
 function reportSeverityRank(report: PrecheckReport): number {
   if (
     report.missing_left_columns.length > 0 ||
@@ -61,6 +69,11 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   onOpenPrompt,
 }) => {
   const [failedOnly, setFailedOnly] = useState(false);
+  const [filesExpanded, setFilesExpanded] = useState(false);
+  const [fileFilter, setFileFilter] = useState<"all" | "assigned" | "unassigned">(
+    "all"
+  );
+  const [fileSearch, setFileSearch] = useState("");
 
   const reports = snapshot?.reports ?? [];
   const sortedReports = useMemo(() => {
@@ -78,29 +91,136 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
     [reports]
   );
 
-  const assignedEntries = Object.entries(session.slot_files).filter(
-    ([, path]) => path && path.trim().length > 0
+  const assignedEntries = useMemo(
+    () =>
+      Object.entries(session.slot_files).filter(
+        ([, path]) => path && path.trim().length > 0
+      ),
+    [session.slot_files]
   );
-  const assignedPathSet = new Set(
-    assignedEntries.map(([, p]) => p.toLowerCase())
-  );
+
+  // Build one unified list of folder CSVs + any external assigned CSVs (no duplicates, no repeated folder paths)
+  const unifiedFiles = useMemo(() => {
+    const slotsByPath = new Map<string, string[]>();
+    for (const [slotKey, p] of assignedEntries) {
+      const norm = p.toLowerCase();
+      const existing = slotsByPath.get(norm) ?? [];
+      existing.push(slotKey);
+      slotsByPath.set(norm, existing);
+    }
+
+    const seenPaths = new Set<string>();
+    const items: Array<{
+      name: string;
+      path: string;
+      sizeBytes?: number;
+      slots: string[];
+    }> = [];
+
+    for (const f of folderCsvs) {
+      const norm = f.path.toLowerCase();
+      seenPaths.add(norm);
+      items.push({
+        name: f.name,
+        path: f.path,
+        sizeBytes: f.size_bytes,
+        slots: slotsByPath.get(norm) ?? [],
+      });
+    }
+
+    for (const [slotKey, p] of assignedEntries) {
+      const norm = p.toLowerCase();
+      if (!seenPaths.has(norm)) {
+        seenPaths.add(norm);
+        items.push({
+          name: baseName(p),
+          path: p,
+          slots: [slotKey],
+        });
+      }
+    }
+
+    return items;
+  }, [folderCsvs, assignedEntries]);
+
+  const filteredFiles = useMemo(() => {
+    const q = fileSearch.trim().toLowerCase();
+    return unifiedFiles.filter((f) => {
+      if (fileFilter === "assigned" && f.slots.length === 0) return false;
+      if (fileFilter === "unassigned" && f.slots.length > 0) return false;
+      if (!q) return true;
+      return (
+        f.name.toLowerCase().includes(q) ||
+        f.slots.some((s) => s.toLowerCase().includes(q))
+      );
+    });
+  }, [unifiedFiles, fileFilter, fileSearch]);
+
+  const assignedFileCount = unifiedFiles.filter((f) => f.slots.length > 0).length;
 
   return (
     <div>
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Active File Set &amp; Workspace Folder</h2>
-            <div className="muted" style={{ fontSize: 12 }}>
-              Config directory:{" "}
-              <span className="mono">
-                {workspace?.config_dir ?? "Not loaded"}
-              </span>
+      {/* Compact Workspace Header Card */}
+      <div className="card" style={{ padding: "14px 18px" }}>
+        <div
+          className="row-flex"
+          style={{ justifyContent: "space-between", gap: 12 }}
+        >
+          <div className="row-flex" style={{ gap: 14 }}>
+            <div>
+              <div className="field-label" style={{ marginBottom: 2 }}>
+                File Set
+              </div>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>
+                {session.active_file_set ?? "Not selected"}
+              </div>
             </div>
+
+            <div
+              style={{
+                width: 1,
+                height: 30,
+                background: "var(--border)",
+              }}
+            />
+
+            <div>
+              <div className="field-label" style={{ marginBottom: 2 }}>
+                Working Folder
+              </div>
+              <div
+                className="mono"
+                style={{
+                  maxWidth: 440,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={session.folder_path ?? undefined}
+              >
+                {session.folder_path ?? "Not selected"}
+              </div>
+            </div>
+
+            <button
+              className="btn btn-sm"
+              onClick={() => setFilesExpanded((prev) => !prev)}
+              title="Toggle unified list of workspace CSV files"
+            >
+              {assignedFileCount > 0
+                ? `${assignedFileCount} assigned / ${unifiedFiles.length} CSVs`
+                : `${unifiedFiles.length} CSVs in folder`}
+              {filesExpanded ? (
+                <ChevronUp size={13} />
+              ) : (
+                <ChevronDown size={13} />
+              )}
+            </button>
           </div>
+
           <div className="row-flex">
-            <button className="btn" onClick={onOpenPrompt}>
-              <FolderSync size={15} />
+            <button className="btn btn-sm" onClick={onOpenPrompt}>
+              <FolderSync size={14} />
               Change File Set / Folder
             </button>
             <button
@@ -118,89 +238,119 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
           </div>
         </div>
 
-        <div className="grid-2">
-          <div className="report-card" style={{ marginBottom: 0 }}>
-            <div className="field-label">Selected File Set</div>
-            <div style={{ fontSize: 15, fontWeight: 600 }}>
-              {session.active_file_set ?? "Not selected"}
+        {/* Collapsible Unified File Drawer (hidden by default so reports sit at top) */}
+        {filesExpanded && (
+          <div
+            style={{
+              marginTop: 12,
+              paddingTop: 12,
+              borderTop: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 8 }}
+            >
+              <div className="row-flex" style={{ gap: 6 }}>
+                <button
+                  className={`btn btn-sm ${fileFilter === "all" ? "btn-primary" : ""}`}
+                  onClick={() => setFileFilter("all")}
+                >
+                  All ({unifiedFiles.length})
+                </button>
+                <button
+                  className={`btn btn-sm ${fileFilter === "assigned" ? "btn-primary" : ""}`}
+                  onClick={() => setFileFilter("assigned")}
+                >
+                  Assigned ({assignedFileCount})
+                </button>
+                <button
+                  className={`btn btn-sm ${fileFilter === "unassigned" ? "btn-primary" : ""}`}
+                  onClick={() => setFileFilter("unassigned")}
+                >
+                  Unassigned ({unifiedFiles.length - assignedFileCount})
+                </button>
+              </div>
+              <div className="row-flex" style={{ gap: 6, flexWrap: "nowrap" }}>
+                <Search size={13} className="muted" />
+                <input
+                  className="input"
+                  style={{ width: 220, padding: "4px 8px", fontSize: 12 }}
+                  value={fileSearch}
+                  onChange={(e) => setFileSearch(e.target.value)}
+                  placeholder="Filter CSV or slot name..."
+                />
+              </div>
             </div>
-            {session.active_file_set &&
-              workspace?.file_sets.file_sets[session.active_file_set] && (
-                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                  {
-                    workspace.file_sets.file_sets[session.active_file_set]
-                      .description
-                  }
-                </div>
+
+            <div
+              style={{
+                maxHeight: 200,
+                overflowY: "auto",
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 6,
+                padding: 8,
+                background: "var(--bg)",
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+              }}
+            >
+              {filteredFiles.length === 0 ? (
+                <span className="muted" style={{ fontSize: 12 }}>
+                  No matching CSV files.
+                </span>
+              ) : (
+                filteredFiles.map((f) => {
+                  const isAssigned = f.slots.length > 0;
+                  return (
+                    <div
+                      key={f.path}
+                      className="chip"
+                      title={
+                        isAssigned
+                          ? `${f.slots.join(", ")} → ${f.path}`
+                          : f.path
+                      }
+                      style={
+                        isAssigned
+                          ? {
+                              border: "1px solid rgba(34, 197, 94, 0.45)",
+                              background: "rgba(34, 197, 94, 0.12)",
+                            }
+                          : undefined
+                      }
+                    >
+                      {f.name}
+                      {f.sizeBytes !== undefined && (
+                        <span className="muted">
+                          {" "}
+                          ({formatBytes(f.sizeBytes)})
+                        </span>
+                      )}
+                      {isAssigned && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            color: "var(--success)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {f.slots.map((s) => s.split(".").pop()).join(", ")}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })
               )}
-          </div>
-
-          <div className="report-card" style={{ marginBottom: 0 }}>
-            <div className="field-label">Working Folder</div>
-            <div className="mono" style={{ wordBreak: "break-all" }}>
-              {session.folder_path ?? "Not selected"}
             </div>
-          </div>
-        </div>
-
-        <div style={{ marginTop: 14 }}>
-          <div className="field-label">
-            Assigned CSV Slots ({assignedEntries.length})
-          </div>
-          {assignedEntries.length === 0 ? (
-            <div className="muted" style={{ fontSize: 13 }}>
-              No explicit slot overrides — CSVs in your working folder are
-              matched automatically by filename.
-            </div>
-          ) : (
-            <div className="chip-list">
-              {assignedEntries.map(([slotKey, filePath]) => (
-                <div key={slotKey} className="chip" title={filePath}>
-                  <strong>{slotKey}</strong>: {filePath}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {folderCsvs.length > 0 && (
-          <div style={{ marginTop: 14 }}>
-            <div className="field-label">
-              All CSV Files in Working Folder ({folderCsvs.length})
-            </div>
-            <div className="chip-list">
-              {folderCsvs.map((f) => {
-                const isAssigned = assignedPathSet.has(f.path.toLowerCase());
-                return (
-                  <div
-                    key={f.path}
-                    className="chip"
-                    title={f.path}
-                    style={
-                      isAssigned
-                        ? {
-                            border: "1px solid rgba(34, 197, 94, 0.45)",
-                            background: "rgba(34, 197, 94, 0.12)",
-                          }
-                        : undefined
-                    }
-                  >
-                    {f.name}{" "}
-                    <span className="muted">({formatBytes(f.size_bytes)})</span>
-                    {isAssigned && (
-                      <span
-                        style={{
-                          marginLeft: 6,
-                          color: "var(--success)",
-                          fontWeight: 600,
-                        }}
-                      >
-                        assigned
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+              Config directory:{" "}
+              <span className="mono">
+                {workspace?.config_dir ?? "Not loaded"}
+              </span>{" "}
+              · Unassigned CSVs in the working folder still auto-resolve by
+              filename.
             </div>
           </div>
         )}
