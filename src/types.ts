@@ -1,0 +1,125 @@
+export interface SlotSpec {
+  required_columns: string[];
+}
+
+export interface FileSetSpec {
+  description: string;
+  slots: Record<string, SlotSpec>;
+}
+
+export interface FileSetsConfig {
+  version: number;
+  file_sets: Record<string, FileSetSpec>;
+}
+
+export interface JoinEndpoint {
+  file_set?: string;
+  slot?: string;
+  from_output?: string;
+  alias?: string;
+}
+
+export interface JoinKeySpec {
+  left: string;
+  right: string;
+  trim: boolean;
+  case_insensitive: boolean;
+}
+
+export interface SelectColumnsSpec {
+  left: string[];
+  right: string[];
+}
+
+export interface PrecheckSpec {
+  check_missing_columns: boolean;
+  flag_unmatched_left_keys: boolean;
+  flag_duplicate_right_keys: boolean;
+  sample_limit: number;
+}
+
+export interface JoinRule {
+  name: string;
+  description: string;
+  left: JoinEndpoint;
+  right: JoinEndpoint;
+  keys: JoinKeySpec[];
+  join_type: string;
+  select_columns: SelectColumnsSpec;
+  precheck: PrecheckSpec;
+  save_as?: string | null;
+}
+
+export interface WorkspaceConfigPayload {
+  config_dir: string;
+  file_sets: FileSetsConfig;
+  join_rules: JoinRule[];
+  overrides_applied: boolean;
+  warnings: string[];
+}
+
+export interface SessionContext {
+  active_file_set: string | null;
+  folder_path: string | null;
+  /** Keyed by `${file_set}.${slot}` -> absolute CSV path */
+  slot_files: Record<string, string>;
+}
+
+export interface PrecheckReport {
+  rule_name: string;
+  missing_left_columns: string[];
+  missing_right_columns: string[];
+  unmatched_left_key_count: number;
+  sample_unmatched_keys: string[];
+  duplicate_right_key_count: number;
+  warnings: string[];
+  passed: boolean;
+}
+
+export interface StepExecutionSummary {
+  rule_name: string;
+  save_as: string | null;
+  result_id: string;
+  row_count: number;
+  columns: string[];
+  parquet_path: string;
+  duration_ms: number;
+}
+
+export interface PipelineRunSummary {
+  steps: StepExecutionSummary[];
+  final_result_id: string | null;
+  final_row_count: number;
+  final_columns: string[];
+}
+
+export interface PreviewPage {
+  total_rows: number;
+  offset: number;
+  limit: number;
+  columns: string[];
+  rows: string[][];
+}
+
+export interface DraftSelectedColumns {
+  left: string[];
+  right: string[];
+  unqualified: string[];
+}
+
+export interface DraftJoinRule {
+  name: string;
+  description: string;
+  left_alias: string;
+  right_alias: string;
+  left_file_set: string;
+  left_slot: string;
+  right_file_set: string;
+  right_slot: string;
+  keys: JoinKeySpec[];
+  join_type: string;
+  selected_columns: DraftSelectedColumns;
+  warnings: string[];
+}
+
+export type ActiveTab = "precheck" | "runner" | "generator";

@@ -1,0 +1,47 @@
+{
+  "version": 2,
+  "join_rules": [
+    {
+      "name": "step1_orders_with_meta",
+      "description": "Attach order metadata to primary orders",
+      "left": { "file_set": "Primary", "slot": "orders", "alias": "ord" },
+      "right": { "file_set": "Primary", "slot": "order_meta", "alias": "meta" },
+      "keys": [
+        { "left": "order_id", "right": "order_id", "trim": true, "case_insensitive": false }
+      ],
+      "join_type": "left",
+      "select_columns": {
+        "left": ["order_id", "batch_id", "item_id", "amount"],
+        "right": ["region"]
+      },
+      "precheck": {
+        "check_missing_columns": true,
+        "flag_unmatched_left_keys": true,
+        "flag_duplicate_right_keys": true,
+        "sample_limit": 25
+      },
+      "save_as": "orders_enriched"
+    },
+    {
+      "name": "step2_add_item_catalog",
+      "description": "Join enriched orders to reference item catalog",
+      "left": { "from_output": "orders_enriched", "alias": "enr" },
+      "right": { "file_set": "Reference", "slot": "item_catalog", "alias": "cat" },
+      "keys": [
+        { "left": "item_id", "right": "item_id", "trim": true, "case_insensitive": false }
+      ],
+      "join_type": "left",
+      "select_columns": {
+        "left": ["order_id", "batch_id", "item_id", "amount", "region"],
+        "right": ["category", "unit_limit"]
+      },
+      "precheck": {
+        "check_missing_columns": true,
+        "flag_unmatched_left_keys": true,
+        "flag_duplicate_right_keys": true,
+        "sample_limit": 25
+      },
+      "save_as": "orders_full_joined"
+    }
+  ]
+}

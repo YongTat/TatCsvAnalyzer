@@ -1,0 +1,357 @@
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use tat_csv_analyser_lib::config::load_workspace_config_from_dir;
+use tat_csv_analyser_lib::engine::{
+    execute_join_pipeline_impl, export_result_impl, get_result_page_impl,
+};
+use tat_csv_analyser_lib::precheck::run_precheck_impl;
+use tat_csv_analyser_lib::sql_converter::{generate_rule_from_sql_impl, save_generated_rule_impl};
+use tempfile::tempdir;
+
+fn write_starter_config(dir: &std::path::Path) {
+    let file_sets = json!({
+        "version": 2,
+        "file_sets": {
+            "Primary": {
+                "description": "Primary transactional tables",
+                "slots": {
+                    "orders": { "required_columns": ["order_id", "batch_id", "item_id", "amount"] },
+                    "order_meta": { "required_columns": ["order_id", "region"] }
+                }
+            },
+            "Reference": {
+                "description": "Reference lookup tables",
+                "slots": {
+                    "item_catalog": { "required_columns": ["item_id", "category", "unit_limit"] }
+                }
+            }
+        }
+    });
+
+    let join_rules = json!({
+        "version": 2,
+        "join_rules": [
+            {
+                "name": "step1_orders_with_meta",
+                "description": "Attach metadata to orders",
+                "left": { "file_set": "Primary", "slot": "orders", "alias": "ord" },
+                "right": { "file_set": "Primary", "slot": "order_meta", "alias": "meta" },
+                "keys": [{ "left": "order_id", "right": "order_id", "trim": true, "case_insensitive": false }],
+                "join_type": "left",
+                "select_columns": {
+                    "left": ["order_id", "batch_id", "item_id", "amount"],
+                    "right": ["region"]
+                },
+                "precheck": {
+                    "check_missing_columns": true,
+                    "flag_unmatched_left_keys": true,
+                    "flag_duplicate_right_keys": true,
+                    "sample_limit": 25
+                },
+                "save_as": "orders_enriched"
+            },
+            {
+                "name": "step2_add_item_catalog",
+                "description": "Join enriched orders to item catalog",
+                "left": { "from_output": "orders_enriched", "alias": "enr" },
+                "right": { "file_set": "Reference", "slot": "item_catalog", "alias": "cat" },
+                "keys": [{ "left": "item_id", "right": "item_id", "trim": true, "case_insensitive": false }],
+                "join_type": "left",
+                "select_columns": {
+                    "left": ["order_id", "batch_id", "item_id", "amount", "region"],
+                    "right": ["category", "unit_limit"]
+                },
+                "precheck": {
+                    "check_missing_columns": true,
+                    "flag_unmatched_left_keys": true,
+                    "flag_duplicate_right_keys": true,
+                    "sample_limit": 25
+                },
+                "save_as": "orders_full_joined"
+            }
+        ]
+    });
+
+    fs::write(
+        dir.join("file_sets.json"),
+        serde_json::to_string_pretty(&file_sets).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("join_rules.json"),
+        serde_json::to_string_pretty(&join_rules).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_pre_read_gating_rejects_empty_file_set_or_files() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+    let cfg = tmp.path().to_str();
+
+    let err1 = run_precheck_impl(cfg, "", &HashMap::new()).unwrap_err();
+    assert!(err1.contains("Pre-read gate blocked"));
+
+    let err2 = run_precheck_impl(cfg, "Primary", &HashMap::new()).unwrap_err();
+    assert!(err2.contains("Pre-read gate blocked"));
+
+    let err3 = execute_join_pipeline_impl(cfg, "", &HashMap::new(), &[], false).unwrap_err();
+    assert!(err3.contains("Pre-read gate blocked"));
+}
+
+#[test]
+fn test_pattern_free_extensibility_and_invalid_chain_order() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    // Add a third file_set without any pattern field via local_overrides.json
+    let overrides = json!({
+        "version": 2,
+        "file_sets": {
+            "External": {
+                "description": "External feed tables",
+                "slots": {
+                    "ext_events": { "required_columns": ["event_id", "item_id"] }
+                }
+            }
+        },
+        "join_rules": [
+            {
+                "name": "step3_ext_with_catalog",
+                "description": "Join external events to item catalog",
+                "left": { "file_set": "External", "slot": "ext_events" },
+                "right": { "file_set": "Reference", "slot": "item_catalog" },
+                "keys": [{ "left": "item_id", "right": "item_id", "trim": true, "case_insensitive": false }],
+                "join_type": "left"
+            }
+        ]
+    });
+    fs::write(
+        tmp.path().join("local_overrides.json"),
+        serde_json::to_string_pretty(&overrides).unwrap(),
+    )
+    .unwrap();
+
+    let payload = load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    assert!(payload.overrides_applied);
+    assert!(payload.file_sets.file_sets.contains_key("External"));
+    assert_eq!(payload.join_rules.len(), 3);
+
+    // Invalid from_output ordering should fail validation
+    let bad_rules = json!({
+        "version": 2,
+        "join_rules": [
+            {
+                "name": "bad_step",
+                "left": { "from_output": "missing_upstream" },
+                "right": { "file_set": "Reference", "slot": "item_catalog" },
+                "keys": [{ "left": "item_id", "right": "item_id" }],
+                "join_type": "left"
+            }
+        ]
+    });
+    fs::write(
+        tmp.path().join("join_rules.json"),
+        serde_json::to_string_pretty(&bad_rules).unwrap(),
+    )
+    .unwrap();
+    let err = load_workspace_config_from_dir(tmp.path().to_str()).unwrap_err();
+    assert!(err.contains("missing_upstream"));
+}
+
+#[test]
+fn test_precheck_detects_missing_columns_unmatched_keys_and_duplicates() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    // 1. Missing column check (`amount` omitted)
+    let bad_orders = tmp.path().join("bad_orders.csv");
+    fs::write(&bad_orders, "order_id,batch_id,item_id\nO1,B1,I1\n").unwrap();
+    let meta = tmp.path().join("order_meta.csv");
+    fs::write(&meta, "order_id,region\nO1,APAC\n").unwrap();
+
+    let mut map = HashMap::new();
+    map.insert(
+        "Primary.orders".to_string(),
+        bad_orders.to_string_lossy().to_string(),
+    );
+    map.insert(
+        "Primary.order_meta".to_string(),
+        meta.to_string_lossy().to_string(),
+    );
+
+    let reports = run_precheck_impl(tmp.path().to_str(), "Primary", &map).unwrap();
+    let step1 = reports
+        .iter()
+        .find(|r| r.rule_name == "step1_orders_with_meta")
+        .unwrap();
+    assert!(step1.missing_left_columns.contains(&"amount".to_string()));
+    assert!(!step1.passed);
+
+    // 2. Unmatched left keys + duplicate right keys check
+    let good_orders = tmp.path().join("good_orders.csv");
+    fs::write(
+        &good_orders,
+        "order_id,batch_id,item_id,amount\n O1 ,B1,I1,100\nO2,B2,I2,200\nO_MISSING,B3,I1,300\n",
+    )
+    .unwrap();
+    let dup_meta = tmp.path().join("dup_meta.csv");
+    fs::write(
+        &dup_meta,
+        "order_id,region\nO1,APAC\nO2,EMEA\nO2,EMEA_Dup\n",
+    )
+    .unwrap();
+
+    map.insert(
+        "Primary.orders".to_string(),
+        good_orders.to_string_lossy().to_string(),
+    );
+    map.insert(
+        "Primary.order_meta".to_string(),
+        dup_meta.to_string_lossy().to_string(),
+    );
+
+    let reports2 = run_precheck_impl(tmp.path().to_str(), "Primary", &map).unwrap();
+    let step1_b = reports2
+        .iter()
+        .find(|r| r.rule_name == "step1_orders_with_meta")
+        .unwrap();
+    assert!(step1_b.missing_left_columns.is_empty());
+    assert_eq!(step1_b.unmatched_left_key_count, 1);
+    assert_eq!(step1_b.sample_unmatched_keys, vec!["O_MISSING".to_string()]);
+    assert_eq!(step1_b.duplicate_right_key_count, 1);
+}
+
+#[test]
+fn test_chained_multi_file_joins_pagination_and_export() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let orders = tmp.path().join("orders.csv");
+    fs::write(
+        &orders,
+        "order_id,batch_id,item_id,amount\nO1,B1,I1,100\nO2,B2,I2,150\nO3,B3,I1,200\n",
+    )
+    .unwrap();
+    let meta = tmp.path().join("order_meta.csv");
+    fs::write(
+        &meta,
+        "order_id,region\nO1,APAC\nO2,EMEA\nO3,APAC\n",
+    )
+    .unwrap();
+    let catalog = tmp.path().join("item_catalog.csv");
+    fs::write(
+        &catalog,
+        "item_id,category,unit_limit\nI1,Hardware,50\nI2,Software,80\n",
+    )
+    .unwrap();
+
+    let mut map = HashMap::new();
+    map.insert(
+        "Primary.orders".to_string(),
+        orders.to_string_lossy().to_string(),
+    );
+    map.insert(
+        "Primary.order_meta".to_string(),
+        meta.to_string_lossy().to_string(),
+    );
+    map.insert(
+        "Reference.item_catalog".to_string(),
+        catalog.to_string_lossy().to_string(),
+    );
+
+    // Execute only step2 explicitly -> engine must auto-resolve step1 dependency!
+    let summary = execute_join_pipeline_impl(
+        tmp.path().to_str(),
+        "Primary",
+        &map,
+        &["step2_add_item_catalog".to_string()],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(summary.steps.len(), 2);
+    assert_eq!(summary.steps[0].rule_name, "step1_orders_with_meta");
+    assert_eq!(summary.steps[1].rule_name, "step2_add_item_catalog");
+    assert_eq!(summary.final_row_count, 3);
+    assert_eq!(
+        summary.final_columns,
+        vec![
+            "order_id",
+            "batch_id",
+            "item_id",
+            "amount",
+            "region",
+            "category",
+            "unit_limit"
+        ]
+    );
+
+    // Test paginated slice (offset=1, limit=2)
+    let result_id = summary.final_result_id.unwrap();
+    let page = get_result_page_impl(&result_id, 1, 2).unwrap();
+    assert_eq!(page.total_rows, 3);
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0][0], "O2");
+    assert_eq!(page.rows[0][5], "Software");
+
+    // Test CSV & Parquet export
+    let csv_out = tmp.path().join("out.csv");
+    export_result_impl(&result_id, csv_out.to_str().unwrap(), "csv").unwrap();
+    assert!(csv_out.is_file());
+    let pq_out = tmp.path().join("out.parquet");
+    export_result_impl(&result_id, pq_out.to_str().unwrap(), "parquet").unwrap();
+    assert!(pq_out.is_file());
+}
+
+#[test]
+fn test_sql_generator_oracle_warnings_and_save() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let sql = "SELECT o.order_id, o.item_id, c.unit_limit \
+               FROM orders o \
+               LEFT JOIN item_catalog c ON TRIM(LOWER(o.item_id)) = TRIM(LOWER(c.item_id))";
+    let draft = generate_rule_from_sql_impl(sql, "oracle").unwrap();
+    assert_eq!(draft.join_type, "left");
+    assert_eq!(draft.left_alias, "o");
+    assert_eq!(draft.right_alias, "c");
+    assert_eq!(draft.keys.len(), 1);
+    assert!(draft.keys[0].trim);
+    assert!(draft.keys[0].case_insensitive);
+    assert_eq!(draft.selected_columns.left, vec!["order_id", "item_id"]);
+    assert_eq!(draft.selected_columns.right, vec!["unit_limit"]);
+    assert!(draft.warnings.is_empty());
+
+    // Unsupported OR + subquery should surface warnings
+    let warn_sql = "SELECT a.id FROM (SELECT id FROM t1) a INNER JOIN t2 b ON a.id = b.id OR a.code = b.code WHERE a.id > 0";
+    let warn_draft = generate_rule_from_sql_impl(warn_sql, "generic").unwrap();
+    assert!(warn_draft.warnings.iter().any(|w| w.contains("OR condition")));
+    assert!(warn_draft.warnings.iter().any(|w| w.contains("Subquery")));
+    assert!(warn_draft.warnings.iter().any(|w| w.contains("WHERE")));
+
+    // Save generated rule and check duplicate guard
+    let new_rule = json!({
+        "name": "generated_rule_1",
+        "description": "Saved from SQL test",
+        "left": { "file_set": "Primary", "slot": "orders", "alias": "o" },
+        "right": { "file_set": "Reference", "slot": "item_catalog", "alias": "c" },
+        "keys": [{ "left": "item_id", "right": "item_id", "trim": true, "case_insensitive": true }],
+        "join_type": "left",
+        "select_columns": { "left": ["order_id", "item_id"], "right": ["unit_limit"] },
+        "precheck": {
+            "check_missing_columns": true,
+            "flag_unmatched_left_keys": true,
+            "flag_duplicate_right_keys": true,
+            "sample_limit": 25
+        }
+    });
+
+    save_generated_rule_impl(tmp.path().to_str(), new_rule.clone(), "join_rules.json").unwrap();
+    let dup_err =
+        save_generated_rule_impl(tmp.path().to_str(), new_rule, "join_rules.json").unwrap_err();
+    assert!(dup_err.contains("already exists"));
+}

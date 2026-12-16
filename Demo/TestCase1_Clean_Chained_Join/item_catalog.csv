@@ -1,0 +1,7 @@
+item_id,category,unit_limit
+ITEM_01,Electronics,180
+ITEM_02,Accessories,120
+ITEM_03,Components,220
+ITEM_04,Packaging,100
+ITEM_05,Instruments,165
+ITEM_06,Consumables,130

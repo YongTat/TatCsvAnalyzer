@@ -1,0 +1,57 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Run Rust integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Windows executable
+        run: npx tauri build --no-bundle
+
+      - name: Package portable Demo bundle (exe + config + Demo testcases)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          Copy-Item -Path "src-tauri/target/release/TatCsvAnalyser.exe" -Destination "dist-portable/TatCsvAnalyser.exe"
+          Copy-Item -Path "config" -Destination "dist-portable/config" -Recurse
+          Copy-Item -Path "Demo/TestCase1_Clean_Chained_Join" -Destination "dist-portable/TestCase1_Clean_Chained_Join" -Recurse
+          Copy-Item -Path "Demo/TestCase2_Precheck_Warnings" -Destination "dist-portable/TestCase2_Precheck_Warnings" -Recurse
+          Copy-Item -Path "Demo/sample_oracle_query.sql" -Destination "dist-portable/sample_oracle_query.sql"
+          Copy-Item -Path "Demo/README_DEMO.md" -Destination "dist-portable/README_DEMO.md"
+
+      - name: Upload TatCsvAnalyser-Windows-Demo artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TatCsvAnalyser-Windows-Demo
+          path: dist-portable/
+          retention-days: 30

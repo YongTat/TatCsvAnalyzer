@@ -1,0 +1,128 @@
+pub mod config;
+pub mod engine;
+pub mod precheck;
+pub mod sql_converter;
+
+use config::{load_workspace_config_from_dir, WorkspaceConfigPayload};
+use engine::{
+    cache_csv_to_parquet_impl, execute_join_pipeline_impl, export_result_impl,
+    get_result_page_impl, PipelineRunSummary, PreviewPage,
+};
+use precheck::{run_precheck_impl, PrecheckReport};
+use sql_converter::{generate_rule_from_sql_impl, save_generated_rule_impl, DraftJoinRule};
+use std::collections::HashMap;
+
+#[tauri::command]
+async fn load_workspace_config(
+    config_dir: Option<String>,
+) -> Result<WorkspaceConfigPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        load_workspace_config_from_dir(config_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn run_precheck(
+    config_dir: Option<String>,
+    active_file_set: String,
+    slot_file_map: HashMap<String, String>,
+) -> Result<Vec<PrecheckReport>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_precheck_impl(config_dir.as_deref(), &active_file_set, &slot_file_map)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn cache_csv_to_parquet(csv_path: String, cache_key: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || cache_csv_to_parquet_impl(&csv_path, &cache_key))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn execute_join_pipeline(
+    config_dir: Option<String>,
+    active_file_set: String,
+    slot_file_map: HashMap<String, String>,
+    rule_names: Vec<String>,
+    use_parquet_cache: bool,
+) -> Result<PipelineRunSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_join_pipeline_impl(
+            config_dir.as_deref(),
+            &active_file_set,
+            &slot_file_map,
+            &rule_names,
+            use_parquet_cache,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn get_result_page(
+    result_id: String,
+    offset: usize,
+    limit: usize,
+) -> Result<PreviewPage, String> {
+    tauri::async_runtime::spawn_blocking(move || get_result_page_impl(&result_id, offset, limit))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn export_result(
+    result_id: String,
+    destination_path: String,
+    format: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_result_impl(&result_id, &destination_path, &format)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn generate_rule_from_sql(sql: String, dialect: String) -> Result<DraftJoinRule, String> {
+    tauri::async_runtime::spawn_blocking(move || generate_rule_from_sql_impl(&sql, &dialect))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_generated_rule(
+    config_dir: Option<String>,
+    rule_json: serde_json::Value,
+    target_file: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_generated_rule_impl(config_dir.as_deref(), rule_json, &target_file)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .invoke_handler(tauri::generate_handler![
+            load_workspace_config,
+            run_precheck,
+            cache_csv_to_parquet,
+            execute_join_pipeline,
+            get_result_page,
+            export_result,
+            generate_rule_from_sql,
+            save_generated_rule
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running TatCsvAnalyser");
+}

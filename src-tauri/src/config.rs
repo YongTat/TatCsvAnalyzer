@@ -1,0 +1,430 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSetsConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub file_sets: BTreeMap<String, FileSetSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSetSpec {
+    #[serde(default)]
+    pub description: String,
+    pub slots: BTreeMap<String, SlotSpec>,
+}
+
+/// Slot specification intentionally has NO filename `pattern` field so analysts
+/// explicitly bind files to slots after choosing the active file set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotSpec {
+    #[serde(default)]
+    pub required_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionContext {
+    pub active_file_set: Option<String>,
+    pub folder_path: Option<String>,
+    pub slot_files: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinRulesFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub join_rules: Vec<JoinRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinRule {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub left: JoinEndpoint,
+    pub right: JoinEndpoint,
+    pub keys: Vec<JoinKeySpec>,
+    #[serde(default = "default_join_type")]
+    pub join_type: String,
+    #[serde(default)]
+    pub select_columns: SelectColumnsSpec,
+    #[serde(default)]
+    pub precheck: PrecheckSpec,
+    #[serde(default)]
+    pub save_as: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinEndpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+impl JoinEndpoint {
+    pub fn is_from_output(&self) -> bool {
+        self.from_output
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn slot_key(&self) -> Option<String> {
+        match (&self.file_set, &self.slot) {
+            (Some(fs), Some(slot)) if !fs.trim().is_empty() && !slot.trim().is_empty() => {
+                Some(format!("{fs}.{slot}"))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinKeySpec {
+    pub left: String,
+    pub right: String,
+    #[serde(default = "default_true")]
+    pub trim: bool,
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SelectColumnsSpec {
+    #[serde(default)]
+    pub left: Vec<String>,
+    #[serde(default)]
+    pub right: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecheckSpec {
+    #[serde(default = "default_true")]
+    pub check_missing_columns: bool,
+    #[serde(default = "default_true")]
+    pub flag_unmatched_left_keys: bool,
+    #[serde(default = "default_true")]
+    pub flag_duplicate_right_keys: bool,
+    #[serde(default = "default_sample_limit")]
+    pub sample_limit: usize,
+}
+
+impl Default for PrecheckSpec {
+    fn default() -> Self {
+        Self {
+            check_missing_columns: true,
+            flag_unmatched_left_keys: true,
+            flag_duplicate_right_keys: true,
+            sample_limit: 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalOverridesFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub file_sets: BTreeMap<String, FileSetSpec>,
+    #[serde(default)]
+    pub join_rules: Vec<JoinRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceConfigPayload {
+    pub config_dir: String,
+    pub file_sets: FileSetsConfig,
+    pub join_rules: Vec<JoinRule>,
+    pub overrides_applied: bool,
+    pub warnings: Vec<String>,
+}
+
+fn default_version() -> u32 {
+    2
+}
+
+fn default_join_type() -> String {
+    "left".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sample_limit() -> usize {
+    25
+}
+
+/// Resolves the external `config/` directory:
+/// 1. Explicit `config_dir` argument if provided and non-empty.
+/// 2. `<exe_dir>/config` (production Windows/Linux bundle layout next to `TatCsvAnalyser.exe`).
+/// 3. Current working directory `config/` (or parent `../config` when running from `src-tauri`).
+pub fn resolve_config_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(dir) = config_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_dir() {
+                return Ok(path);
+            }
+            return Err(format!("Specified config directory does not exist: {}", trimmed));
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let candidate = exe_dir.join("config");
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let direct = cwd.join("config");
+        if direct.is_dir() {
+            return Ok(direct);
+        }
+        if let Some(parent) = cwd.parent() {
+            let parent_config = parent.join("config");
+            if parent_config.is_dir() {
+                return Ok(parent_config);
+            }
+        }
+    }
+
+    Err("Could not locate external config/ directory next to TatCsvAnalyser.exe or workspace root".to_string())
+}
+
+/// Loads `file_sets.json`, `join_rules.json`, and optional `local_overrides.json`,
+/// merges overrides, and validates rule endpoints and `save_as` / `from_output` ordering.
+/// Never reads any user CSV files.
+pub fn load_workspace_config_from_dir(config_dir: Option<&str>) -> Result<WorkspaceConfigPayload, String> {
+    let dir = resolve_config_dir(config_dir)?;
+    let file_sets_path = dir.join("file_sets.json");
+    let join_rules_path = dir.join("join_rules.json");
+    let overrides_path = dir.join("local_overrides.json");
+
+    let file_sets_raw = fs::read_to_string(&file_sets_path)
+        .map_err(|e| format!("Failed to read {}: {}", file_sets_path.display(), e))?;
+    let mut file_sets: FileSetsConfig = serde_json::from_str(&file_sets_raw)
+        .map_err(|e| format!("Invalid JSON in {}: {}", file_sets_path.display(), e))?;
+
+    let join_rules_raw = fs::read_to_string(&join_rules_path)
+        .map_err(|e| format!("Failed to read {}: {}", join_rules_path.display(), e))?;
+    let join_rules_file: JoinRulesFile = serde_json::from_str(&join_rules_raw)
+        .map_err(|e| format!("Invalid JSON in {}: {}", join_rules_path.display(), e))?;
+    let mut join_rules = join_rules_file.join_rules;
+
+    let mut overrides_applied = false;
+    let mut warnings = Vec::new();
+
+    if overrides_path.exists() {
+        let overrides_raw = fs::read_to_string(&overrides_path)
+            .map_err(|e| format!("Failed to read {}: {}", overrides_path.display(), e))?;
+        if !overrides_raw.trim().is_empty() {
+            let overrides: LocalOverridesFile = serde_json::from_str(&overrides_raw)
+                .map_err(|e| format!("Invalid JSON in {}: {}", overrides_path.display(), e))?;
+
+            if !overrides.file_sets.is_empty() || !overrides.join_rules.is_empty() {
+                overrides_applied = true;
+            }
+
+            for (fs_name, fs_spec) in overrides.file_sets {
+                file_sets.file_sets.insert(fs_name, fs_spec);
+            }
+
+            for override_rule in overrides.join_rules {
+                if let Some(pos) = join_rules.iter().position(|r| r.name == override_rule.name) {
+                    warnings.push(format!(
+                        "Rule '{}' overridden by local_overrides.json",
+                        override_rule.name
+                    ));
+                    join_rules[pos] = override_rule;
+                } else {
+                    join_rules.push(override_rule);
+                }
+            }
+        }
+    }
+
+    validate_join_rules(&file_sets, &join_rules)?;
+
+    Ok(WorkspaceConfigPayload {
+        config_dir: dir.to_string_lossy().to_string(),
+        file_sets,
+        join_rules,
+        overrides_applied,
+        warnings,
+    })
+}
+
+pub fn validate_join_rules(file_sets: &FileSetsConfig, rules: &[JoinRule]) -> Result<(), String> {
+    let mut seen_rule_names = HashSet::new();
+    let mut available_outputs = HashSet::new();
+
+    for rule in rules {
+        let rule_name = rule.name.trim();
+        if rule_name.is_empty() {
+            return Err("Join rule name cannot be empty".to_string());
+        }
+        if !seen_rule_names.insert(rule_name.to_string()) {
+            return Err(format!("Duplicate join rule name detected: '{}'", rule_name));
+        }
+
+        if rule.keys.is_empty() {
+            return Err(format!("Join rule '{}' must define at least one join key", rule_name));
+        }
+
+        validate_join_type(&rule.join_type, rule_name)?;
+        validate_endpoint(&rule.left, "left", rule_name, file_sets, &available_outputs)?;
+        validate_endpoint(&rule.right, "right", rule_name, file_sets, &available_outputs)?;
+
+        if let Some(save_as) = &rule.save_as {
+            let trimmed = save_as.trim();
+            if !trimmed.is_empty() {
+                if !available_outputs.insert(trimmed.to_string()) {
+                    return Err(format!(
+                        "Duplicate save_as output '{}' in rule '{}'",
+                        trimmed, rule_name
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_join_type(join_type: &str, rule_name: &str) -> Result<(), String> {
+    match join_type.trim().to_ascii_lowercase().as_str() {
+        "left" | "inner" | "full" | "outer" | "right" | "semi" | "anti" => Ok(()),
+        other => Err(format!(
+            "Unsupported join_type '{}' in rule '{}'",
+            other, rule_name
+        )),
+    }
+}
+
+fn validate_endpoint(
+    endpoint: &JoinEndpoint,
+    side: &str,
+    rule_name: &str,
+    file_sets: &FileSetsConfig,
+    available_outputs: &HashSet<String>,
+) -> Result<(), String> {
+    let has_from_output = endpoint.is_from_output();
+    let has_slot_ref = endpoint.file_set.is_some() || endpoint.slot.is_some();
+
+    if has_from_output && has_slot_ref {
+        return Err(format!(
+            "Rule '{}' {} endpoint cannot specify both from_output and file_set/slot",
+            rule_name, side
+        ));
+    }
+
+    if has_from_output {
+        let output_name = endpoint.from_output.as_deref().unwrap().trim();
+        if !available_outputs.contains(output_name) {
+            return Err(format!(
+                "Rule '{}' {} endpoint references from_output '{}' before any earlier step saves it",
+                rule_name, side, output_name
+            ));
+        }
+        return Ok(());
+    }
+
+    let fs_name = endpoint
+        .file_set
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Rule '{}' {} endpoint must specify either from_output or file_set + slot",
+                rule_name, side
+            )
+        })?;
+    let slot_name = endpoint
+        .slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Rule '{}' {} endpoint is missing slot name for file_set '{}'",
+                rule_name, side, fs_name
+            )
+        })?;
+
+    let fs_spec = file_sets.file_sets.get(fs_name).ok_or_else(|| {
+        format!(
+            "Rule '{}' {} endpoint references unknown file_set '{}'",
+            rule_name, side, fs_name
+        )
+    })?;
+
+    if !fs_spec.slots.contains_key(slot_name) {
+        return Err(format!(
+            "Rule '{}' {} endpoint references unknown slot '{}' in file_set '{}'",
+            rule_name, side, slot_name, fs_name
+        ));
+    }
+
+    Ok(())
+}
+
+/// Resolves a user-writable cache directory under OS app/local data
+/// (`%LOCALAPPDATA%/TatCsvAnalyser/cache` on Windows, `~/.local/share/TatCsvAnalyser/cache` on Linux).
+pub fn resolve_cache_dir() -> Result<PathBuf, String> {
+    let base = dirs::data_local_dir()
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let cache_dir = base.join("TatCsvAnalyser").join("cache");
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed to create cache directory {}: {}", cache_dir.display(), e))?;
+    Ok(cache_dir)
+}
+
+/// Resolves the slot file path from `slot_file_map`, accepting either `"FileSet.slot"`
+/// or bare `"slot"` keys for ergonomic frontend bindings.
+pub fn resolve_slot_file_path<'a>(
+    slot_file_map: &'a HashMap<String, String>,
+    file_set: &str,
+    slot: &str,
+) -> Option<&'a str> {
+    let qualified = format!("{file_set}.{slot}");
+    slot_file_map
+        .get(&qualified)
+        .or_else(|| slot_file_map.get(slot))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Helper to read CSV header columns without scanning the entire file.
+pub fn read_csv_headers(path: &Path) -> Result<Vec<String>, String> {
+    if !path.is_file() {
+        return Err(format!("CSV file does not exist: {}", path.display()));
+    }
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_path(path)
+        .map_err(|e| format!("Failed to open CSV {}: {}", path.display(), e))?;
+    let headers = reader
+        .headers()
+        .map_err(|e| format!("Failed to read headers from {}: {}", path.display(), e))?;
+    Ok(headers
+        .iter()
+        .map(|h| h.trim_start_matches('\u{feff}').to_string())
+        .collect())
+}

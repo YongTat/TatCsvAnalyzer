@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "file_sets": {
+    "Primary": {
+      "description": "Primary transactional or event CSV tables (customize in config/file_sets.json)",
+      "slots": {
+        "orders": {
+          "required_columns": ["order_id", "batch_id", "item_id", "amount"]
+        },
+        "order_meta": {
+          "required_columns": ["order_id", "region"]
+        }
+      }
+    },
+    "Reference": {
+      "description": "Reference and lookup CSV tables (customize in config/file_sets.json)",
+      "slots": {
+        "item_catalog": {
+          "required_columns": ["item_id", "category", "unit_limit"]
+        }
+      }
+    }
+  }
+}
