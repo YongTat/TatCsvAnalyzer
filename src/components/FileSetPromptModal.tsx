@@ -230,8 +230,10 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
     const assignedCount = Object.values(slotFiles).filter(
       (v) => v && v.trim().length > 0
     ).length;
-    if (assignedCount === 0) {
-      setError("Assign at least one CSV file to a slot before reading files.");
+    if (assignedCount === 0 && folderCsvs.length === 0) {
+      setError(
+        "No CSV files found in the selected folder. Pick a folder containing CSVs or assign at least one CSV file."
+      );
       return;
     }
 

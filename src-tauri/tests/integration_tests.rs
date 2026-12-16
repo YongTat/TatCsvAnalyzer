@@ -568,3 +568,193 @@ fn test_save_rule_chain_3_tables_end_to_end() {
     assert!(summary.final_columns.contains(&"avail".to_string()));
     assert!(summary.final_columns.contains(&"eff".to_string()));
 }
+
+#[test]
+fn test_export_rules_and_bundle() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    // 1. Export all rules as standard join_rules.json
+    let all_out = tmp.path().join("exported_all.json");
+    tat_csv_analyser_lib::sql_converter::export_rules_impl(
+        tmp.path().to_str(),
+        all_out.to_str().unwrap(),
+        &[],
+        false,
+    )
+    .unwrap();
+    let parsed_all: tat_csv_analyser_lib::config::JoinRulesFile =
+        serde_json::from_str(&fs::read_to_string(&all_out).unwrap()).unwrap();
+    assert_eq!(parsed_all.join_rules.len(), 2);
+
+    // 2. Export a single filtered rule
+    let one_out = tmp.path().join("exported_one.json");
+    tat_csv_analyser_lib::sql_converter::export_rules_impl(
+        tmp.path().to_str(),
+        one_out.to_str().unwrap(),
+        &["step1_orders_with_meta".to_string()],
+        false,
+    )
+    .unwrap();
+    let parsed_one: tat_csv_analyser_lib::config::JoinRulesFile =
+        serde_json::from_str(&fs::read_to_string(&one_out).unwrap()).unwrap();
+    assert_eq!(parsed_one.join_rules.len(), 1);
+    assert_eq!(parsed_one.join_rules[0].name, "step1_orders_with_meta");
+
+    // 3. Export full portable bundle (file_sets + join_rules)
+    let bundle_out = tmp.path().join("exported_bundle.json");
+    tat_csv_analyser_lib::sql_converter::export_rules_impl(
+        tmp.path().to_str(),
+        bundle_out.to_str().unwrap(),
+        &[],
+        true,
+    )
+    .unwrap();
+    let parsed_bundle: tat_csv_analyser_lib::config::LocalOverridesFile =
+        serde_json::from_str(&fs::read_to_string(&bundle_out).unwrap()).unwrap();
+    assert!(parsed_bundle.file_sets.contains_key("Primary"));
+    assert!(parsed_bundle.file_sets.contains_key("Reference"));
+    assert_eq!(parsed_bundle.join_rules.len(), 2);
+}
+
+#[test]
+fn test_working_folder_auto_resolves_all_csvs() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    // Place CSVs in a separate working folder with zero explicit slot_file_map entries
+    let data_dir = tmp.path().join("workspace_csvs");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("orders.csv"),
+        "order_id,batch_id,item_id,amount\nO1,B1,I1,100\nO2,B2,I2,200\n",
+    )
+    .unwrap();
+    fs::write(data_dir.join("order_meta.csv"), "order_id,region\nO1,APAC\nO2,EMEA\n").unwrap();
+    fs::write(
+        data_dir.join("item_catalog.csv"),
+        "item_id,category,unit_limit\nI1,HW,50\nI2,SW,80\n",
+    )
+    .unwrap();
+
+    let empty_map = HashMap::new();
+    let reports = tat_csv_analyser_lib::precheck::run_precheck_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &empty_map,
+    )
+    .unwrap();
+    let step1 = reports
+        .iter()
+        .find(|r| r.rule_name == "step1_orders_with_meta")
+        .unwrap();
+    assert!(step1.passed);
+
+    let summary = tat_csv_analyser_lib::engine::execute_join_pipeline_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &empty_map,
+        &["step2_add_item_catalog".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(summary.steps.len(), 2);
+    assert_eq!(summary.final_row_count, 2);
+}
+
+#[test]
+fn test_sql_generator_3_table_chain() {
+    let sql = "SELECT t1.eq_id, t1.area, t2.avail, t3.eff \
+               FROM equipment_info.csv t1 \
+               LEFT JOIN equipment_availability.csv t2 ON t1.eq_id = t2.eq_id \
+               INNER JOIN equipment_efficiency.csv t3 ON t3.eq_id = t1.eq_id";
+    let chain =
+        tat_csv_analyser_lib::sql_converter::generate_rule_chain_from_sql_impl(sql, "oracle")
+            .unwrap();
+
+    assert_eq!(chain.steps.len(), 2);
+    assert!(chain.warnings.is_empty());
+
+    let s1 = &chain.steps[0];
+    assert_eq!(s1.left_slot, "equipment_info");
+    assert_eq!(s1.right_slot, "equipment_availability");
+    assert_eq!(s1.join_type, "left");
+    assert!(s1.left_from_output.is_none());
+    assert!(s1.save_as.is_some());
+
+    let s2 = &chain.steps[1];
+    assert_eq!(s2.left_from_output, s1.save_as);
+    assert_eq!(s2.right_slot, "equipment_efficiency");
+    assert_eq!(s2.join_type, "inner");
+    assert_eq!(s2.keys.len(), 1);
+    assert_eq!(s2.keys[0].left, "eq_id");
+    assert_eq!(s2.keys[0].right, "eq_id");
+    assert!(s2.selected_columns.left.contains(&"eq_id".to_string()));
+    assert!(s2.selected_columns.left.contains(&"avail".to_string()));
+    assert_eq!(s2.selected_columns.right, vec!["eff".to_string()]);
+}
+
+#[test]
+fn test_result_chart_aggregations() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let data_dir = tmp.path().join("chart_csvs");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("orders.csv"),
+        "order_id,batch_id,item_id,amount\nO1,B1,I1,100\nO2,B2,I2,150\nO3,B3,I1,250\nO4,B4,I2,50\n",
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("order_meta.csv"),
+        "order_id,region\nO1,APAC\nO2,EMEA\nO3,APAC\nO4,AMER\n",
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("item_catalog.csv"),
+        "item_id,category,unit_limit\nI1,HW,50\nI2,SW,80\n",
+    )
+    .unwrap();
+
+    let summary = tat_csv_analyser_lib::engine::execute_join_pipeline_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &HashMap::new(),
+        &["step2_add_item_catalog".to_string()],
+        false,
+    )
+    .unwrap();
+    let result_id = summary.final_result_id.unwrap();
+
+    // 1. Bar chart: SUM(amount) by region (APAC=350, EMEA=150, AMER=50)
+    let bar = tat_csv_analyser_lib::engine::get_result_chart_data_impl(
+        &result_id,
+        "bar",
+        "region",
+        Some("amount"),
+        "sum",
+        10,
+    )
+    .unwrap();
+    assert_eq!(bar.total_groups, 3);
+    assert_eq!(bar.points[0].label, "APAC");
+    assert!((bar.points[0].value - 350.0).abs() < 1e-6);
+
+    // 2. Histogram on numeric `amount` column (4 bins)
+    let hist = tat_csv_analyser_lib::engine::get_result_chart_data_impl(
+        &result_id,
+        "histogram",
+        "amount",
+        None,
+        "count",
+        4,
+    )
+    .unwrap();
+    assert_eq!(hist.points.len(), 4);
+    let total_binned: f64 = hist.points.iter().map(|p| p.value).sum();
+    assert!((total_binned - 4.0).abs() < 1e-6);
+}

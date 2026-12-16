@@ -114,11 +114,19 @@ export interface DraftJoinRule {
   right_alias: string;
   left_file_set: string;
   left_slot: string;
+  left_from_output?: string | null;
   right_file_set: string;
   right_slot: string;
   keys: JoinKeySpec[];
   join_type: string;
   selected_columns: DraftSelectedColumns;
+  save_as?: string | null;
+  warnings: string[];
+}
+
+export interface DraftJoinChain {
+  chain_name: string;
+  steps: DraftJoinRule[];
   warnings: string[];
 }
 
@@ -136,6 +144,20 @@ export interface PrecheckSnapshot {
   slotFiles: Record<string, string>;
   fileFingerprints: Record<string, string>;
   rulesSignature: string;
+}
+
+export interface ChartPoint {
+  label: string;
+  value: number;
+}
+
+export interface ChartSeriesPayload {
+  chart_type: string;
+  x_column: string;
+  y_column?: string | null;
+  aggregation: string;
+  points: ChartPoint[];
+  total_groups: number;
 }
 
 export type ActiveTab = "precheck" | "runner" | "editor" | "generator";

@@ -188,6 +188,7 @@ export const App: React.FC = () => {
         invoke<PrecheckReport[]>("run_precheck", {
           configDir: workspace?.config_dir ?? null,
           activeFileSet: session.active_file_set,
+          folderPath: session.folder_path ?? null,
           slotFileMap: session.slot_files,
         }),
         invoke<Record<string, string>>("get_files_fingerprint", {
@@ -325,6 +326,7 @@ export const App: React.FC = () => {
         {activeTab === "editor" && (
           <RuleEditor
             workspace={workspace}
+            activeFileSet={session.active_file_set}
             folderCsvs={folderCsvs}
             onConfigReload={loadConfig}
           />
@@ -333,6 +335,7 @@ export const App: React.FC = () => {
         {activeTab === "generator" && (
           <RuleGenerator
             workspace={workspace}
+            activeFileSet={session.active_file_set}
             folderCsvs={folderCsvs}
             onConfigReload={loadConfig}
           />

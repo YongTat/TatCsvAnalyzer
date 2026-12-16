@@ -48,11 +48,22 @@ pub struct DraftJoinRule {
     pub right_alias: String,
     pub left_file_set: String,
     pub left_slot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_from_output: Option<String>,
     pub right_file_set: String,
     pub right_slot: String,
     pub keys: Vec<JoinKeySpec>,
     pub join_type: String,
     pub selected_columns: DraftSelectedColumns,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_as: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftJoinChain {
+    pub chain_name: String,
+    pub steps: Vec<DraftJoinRule>,
     pub warnings: Vec<String>,
 }
 
@@ -189,19 +200,19 @@ fn extract_column_ref(expr: &SqlExpr, warnings: &mut Vec<String>) -> Option<Extr
 
 fn extract_on_keys(
     expr: &SqlExpr,
-    left_alias: &str,
+    left_aliases: &[String],
     right_alias: &str,
     keys: &mut Vec<JoinKeySpec>,
     warnings: &mut Vec<String>,
 ) {
     match expr {
         SqlExpr::Nested(inner) => {
-            extract_on_keys(inner, left_alias, right_alias, keys, warnings);
+            extract_on_keys(inner, left_aliases, right_alias, keys, warnings);
         }
         SqlExpr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => {
-                extract_on_keys(left, left_alias, right_alias, keys, warnings);
-                extract_on_keys(right, left_alias, right_alias, keys, warnings);
+                extract_on_keys(left, left_aliases, right_alias, keys, warnings);
+                extract_on_keys(right, left_aliases, right_alias, keys, warnings);
             }
             BinaryOperator::Or => {
                 warnings.push(format!(
@@ -216,18 +227,18 @@ fn extract_on_keys(
                     let trim = l.trim || r.trim;
                     let case_insensitive = l.case_insensitive || r.case_insensitive;
 
-                    // Orient left/right based on alias qualifiers when present
-                    let swapped = l
+                    let l_is_right = l
                         .qualifier
                         .as_deref()
                         .map(|q| q.eq_ignore_ascii_case(right_alias))
-                        .unwrap_or(false)
-                        && r.qualifier
-                            .as_deref()
-                            .map(|q| q.eq_ignore_ascii_case(left_alias))
-                            .unwrap_or(false);
+                        .unwrap_or(false);
+                    let r_is_left = r
+                        .qualifier
+                        .as_deref()
+                        .map(|q| left_aliases.iter().any(|a| a.eq_ignore_ascii_case(q)))
+                        .unwrap_or(false);
 
-                    if swapped {
+                    if l_is_right && r_is_left {
                         keys.push(JoinKeySpec {
                             left: r.column,
                             right: l.column,
@@ -257,9 +268,24 @@ fn extract_on_keys(
     }
 }
 
-/// Parses a `SELECT ... JOIN ... ON ...` SQL statement (Oracle or Generic dialect)
-/// into a `DraftJoinRule` with warnings for any unmapped SQL constructs.
+/// Parses a single-join `SELECT ... JOIN ... ON ...` SQL statement into a `DraftJoinRule`.
 pub fn generate_rule_from_sql_impl(sql: &str, dialect: &str) -> Result<DraftJoinRule, String> {
+    let chain = generate_rule_chain_from_sql_impl(sql, dialect)?;
+    let mut first = chain
+        .steps
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No join steps extracted from SQL.".to_string())?;
+    first.warnings = chain.warnings;
+    Ok(first)
+}
+
+/// Parses a 2-table or multi-table (3+) `SELECT ... FROM t1 JOIN t2 ON ... JOIN t3 ON ...`
+/// SQL query (Oracle or Generic dialect) into a chained `DraftJoinChain`.
+pub fn generate_rule_chain_from_sql_impl(
+    sql: &str,
+    dialect: &str,
+) -> Result<DraftJoinChain, String> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err("SQL input cannot be empty.".to_string());
@@ -333,85 +359,36 @@ pub fn generate_rule_from_sql_impl(sql: &str, dialect: &str) -> Result<DraftJoin
         );
     }
 
-    let (left_table, left_alias) = table_factor_name_and_alias(&first_from.relation, &mut warnings);
-
-    let first_join = first_from.joins.first().ok_or_else(|| {
-        "SELECT query must contain at least one JOIN ... ON clause.".to_string()
-    })?;
-
-    if first_from.joins.len() > 1 {
-        warnings.push(format!(
-            "{} JOIN clauses found; only the first JOIN was extracted. Split additional joins into chained rules using save_as / from_output.",
-            first_from.joins.len()
-        ));
+    if first_from.joins.is_empty() {
+        return Err("SELECT query must contain at least one JOIN ... ON clause.".to_string());
     }
 
-    let (right_table, right_alias) = table_factor_name_and_alias(&first_join.relation, &mut warnings);
-    let join_type = map_join_operator(&first_join.join_operator, &mut warnings);
-
-    let mut keys = Vec::new();
-    let constraint = match &first_join.join_operator {
-        JoinOperator::Inner(c)
-        | JoinOperator::LeftOuter(c)
-        | JoinOperator::RightOuter(c)
-        | JoinOperator::FullOuter(c)
-        | JoinOperator::LeftSemi(c)
-        | JoinOperator::LeftAnti(c) => Some(c),
-        _ => None,
+    let (base_table, base_alias) = table_factor_name_and_alias(&first_from.relation, &mut warnings);
+    let total_joins = first_from.joins.len();
+    let chain_name = if total_joins == 1 {
+        let (rt, _) = table_factor_name_and_alias(&first_from.joins[0].relation, &mut Vec::new());
+        format!("join_{}_{}", base_table.to_lowercase(), rt.to_lowercase())
+    } else {
+        format!("chain_{}_{}tables", base_table.to_lowercase(), total_joins + 1)
     };
 
-    match constraint {
-        Some(JoinConstraint::On(on_expr)) => {
-            extract_on_keys(on_expr, &left_alias, &right_alias, &mut keys, &mut warnings);
-        }
-        Some(JoinConstraint::Using(cols)) => {
-            for ident in cols {
-                let col_name = ident.value.clone();
-                if !col_name.is_empty() {
-                    keys.push(JoinKeySpec {
-                        left: col_name.clone(),
-                        right: col_name,
-                        trim: true,
-                        case_insensitive: false,
-                    });
-                }
-            }
-        }
-        _ => {
-            warnings.push("No ON / USING join constraint found; add join keys manually.".to_string());
-        }
-    }
-
-    let mut selected_columns = DraftSelectedColumns {
-        left: Vec::new(),
-        right: Vec::new(),
-        unqualified: Vec::new(),
-    };
+    // Collect projected columns grouped by qualifier (lowercase) or unqualified
+    let mut cols_by_qualifier: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut unqualified_cols: Vec<String> = Vec::new();
+    let mut has_wildcard = false;
 
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 match expr {
                     SqlExpr::CompoundIdentifier(idents) if idents.len() >= 2 => {
-                        let qual = &idents[idents.len() - 2].value;
+                        let qual = idents[idents.len() - 2].value.to_ascii_lowercase();
                         let col_name = idents[idents.len() - 1].value.clone();
-                        if qual.eq_ignore_ascii_case(&left_alias)
-                            || qual.eq_ignore_ascii_case(&left_table)
-                        {
-                            selected_columns.left.push(col_name);
-                        } else if qual.eq_ignore_ascii_case(&right_alias)
-                            || qual.eq_ignore_ascii_case(&right_table)
-                        {
-                            selected_columns.right.push(col_name);
-                        } else {
-                            selected_columns.unqualified.push(format!("{qual}.{col_name}"));
-                            warnings.push(format!(
-                                "Column '{qual}.{col_name}' did not match left alias '{left_alias}' or right alias '{right_alias}'."
-                            ));
-                        }
+                        cols_by_qualifier.entry(qual).or_default().push(col_name);
                     }
                     SqlExpr::Identifier(ident) => {
-                        selected_columns.unqualified.push(ident.value.clone());
+                        unqualified_cols.push(ident.value.clone());
                     }
                     other => {
                         warnings.push(format!(
@@ -422,6 +399,7 @@ pub fn generate_rule_from_sql_impl(sql: &str, dialect: &str) -> Result<DraftJoin
                 }
             }
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                has_wildcard = true;
                 warnings.push(
                     "Wildcard (*) projection detected; leave select_columns empty to include all columns or pick explicit columns."
                         .to_string(),
@@ -430,18 +408,210 @@ pub fn generate_rule_from_sql_impl(sql: &str, dialect: &str) -> Result<DraftJoin
         }
     }
 
-    Ok(DraftJoinRule {
-        name: format!("join_{}_{}", left_table.to_lowercase(), right_table.to_lowercase()),
-        description: format!("Generated from SQL ({} join {} -> {})", join_type, left_table, right_table),
-        left_alias,
-        right_alias,
-        left_file_set: String::new(),
-        left_slot: left_table,
-        right_file_set: String::new(),
-        right_slot: right_table,
-        keys,
-        join_type,
-        selected_columns,
+    let mut accumulated_aliases = vec![base_alias.clone(), base_table.clone()];
+    let mut known_qualifiers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    known_qualifiers.insert(base_alias.to_ascii_lowercase());
+    known_qualifiers.insert(base_table.to_ascii_lowercase());
+
+    let mut steps: Vec<DraftJoinRule> = Vec::with_capacity(total_joins);
+
+    // Pre-extract each join's metadata and keys
+    let mut parsed_joins: Vec<(String, String, String, Vec<JoinKeySpec>)> =
+        Vec::with_capacity(total_joins);
+
+    for join in &first_from.joins {
+        let (right_table, right_alias) = table_factor_name_and_alias(&join.relation, &mut warnings);
+        let join_type = map_join_operator(&join.join_operator, &mut warnings);
+
+        let mut keys = Vec::new();
+        let constraint = match &join.join_operator {
+            JoinOperator::Inner(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::LeftAnti(c) => Some(c),
+            _ => None,
+        };
+
+        match constraint {
+            Some(JoinConstraint::On(on_expr)) => {
+                extract_on_keys(
+                    on_expr,
+                    &accumulated_aliases,
+                    &right_alias,
+                    &mut keys,
+                    &mut warnings,
+                );
+            }
+            Some(JoinConstraint::Using(cols)) => {
+                for ident in cols {
+                    let col_name = ident.value.clone();
+                    if !col_name.is_empty() {
+                        keys.push(JoinKeySpec {
+                            left: col_name.clone(),
+                            right: col_name,
+                            trim: true,
+                            case_insensitive: false,
+                        });
+                    }
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "No ON / USING join constraint found for '{}'; add join keys manually.",
+                    right_table
+                ));
+            }
+        }
+
+        accumulated_aliases.push(right_alias.clone());
+        accumulated_aliases.push(right_table.clone());
+        known_qualifiers.insert(right_alias.to_ascii_lowercase());
+        known_qualifiers.insert(right_table.to_ascii_lowercase());
+        parsed_joins.push((right_table, right_alias, join_type, keys));
+    }
+
+    // Warn on any projected qualifier that didn't match any table/alias
+    for qual in cols_by_qualifier.keys() {
+        if !known_qualifiers.contains(qual) {
+            warnings.push(format!(
+                "Projected table qualifier '{}' did not match any FROM/JOIN table or alias.",
+                qual
+            ));
+        }
+    }
+
+    // Helper to pull unique columns for a table/alias
+    let get_cols = |alias: &str, table: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for key in [alias.to_ascii_lowercase(), table.to_ascii_lowercase()] {
+            if let Some(list) = cols_by_qualifier.get(&key) {
+                for c in list {
+                    if !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // Collect left-side columns that future steps will need as join keys so intermediate
+    // steps don't drop a key column before a downstream join uses it.
+    let mut future_left_keys_after: Vec<Vec<String>> = vec![Vec::new(); total_joins];
+    for idx in 0..total_joins {
+        let mut needed = Vec::new();
+        for later in &parsed_joins[(idx + 1)..] {
+            for k in &later.3 {
+                if !needed.contains(&k.left) {
+                    needed.push(k.left.clone());
+                }
+            }
+        }
+        future_left_keys_after[idx] = needed;
+    }
+
+    let mut carried_left_cols: Vec<String> = if has_wildcard {
+        Vec::new()
+    } else {
+        get_cols(&base_alias, &base_table)
+    };
+
+    for (idx, (right_table, right_alias, join_type, keys)) in parsed_joins.into_iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx + 1 == total_joins;
+        let step_name = if total_joins == 1 {
+            chain_name.clone()
+        } else {
+            format!("{}_step{}", chain_name, idx + 1)
+        };
+        let prev_out = if is_first {
+            None
+        } else {
+            Some(format!("{}_step{}_out", chain_name, idx))
+        };
+        let save_as = if total_joins == 1 {
+            None
+        } else if is_last {
+            Some(format!("{}_final", chain_name))
+        } else {
+            Some(format!("{}_step{}_out", chain_name, idx + 1))
+        };
+
+        let right_cols = if has_wildcard {
+            Vec::new()
+        } else {
+            get_cols(&right_alias, &right_table)
+        };
+
+        let mut step_left_cols = carried_left_cols.clone();
+        if !has_wildcard && (!step_left_cols.is_empty() || !right_cols.is_empty()) {
+            // Ensure any key needed by downstream steps stays in the intermediate output
+            for needed_key in &future_left_keys_after[idx] {
+                if !step_left_cols.contains(needed_key) && !right_cols.contains(needed_key) {
+                    step_left_cols.push(needed_key.clone());
+                }
+            }
+        }
+
+        // Update carried columns for next step
+        if !has_wildcard {
+            let mut next_carried = step_left_cols.clone();
+            for rc in &right_cols {
+                if !next_carried.contains(rc) {
+                    next_carried.push(rc.clone());
+                }
+            }
+            carried_left_cols = next_carried;
+        }
+
+        let left_desc = if is_first {
+            base_table.clone()
+        } else {
+            prev_out.clone().unwrap_or_default()
+        };
+
+        steps.push(DraftJoinRule {
+            name: step_name,
+            description: format!(
+                "Generated from SQL ({} join {} -> {})",
+                join_type, left_desc, right_table
+            ),
+            left_alias: if is_first {
+                base_alias.clone()
+            } else {
+                format!("s{}", idx)
+            },
+            right_alias,
+            left_file_set: String::new(),
+            left_slot: if is_first {
+                base_table.clone()
+            } else {
+                String::new()
+            },
+            left_from_output: prev_out,
+            right_file_set: String::new(),
+            right_slot: right_table,
+            keys,
+            join_type,
+            selected_columns: DraftSelectedColumns {
+                left: step_left_cols,
+                right: right_cols,
+                unqualified: if is_last {
+                    unqualified_cols.clone()
+                } else {
+                    Vec::new()
+                },
+            },
+            save_as,
+            warnings: Vec::new(),
+        });
+    }
+
+    Ok(DraftJoinChain {
+        chain_name,
+        steps,
         warnings,
     })
 }
@@ -813,4 +983,67 @@ pub fn save_rule_chain_impl(
     }
 
     Ok(count)
+}
+
+/// Exports all or selected join rules to a user-chosen `.json` path.
+/// - When `include_file_sets` is `false`, writes standard `join_rules.json` format.
+/// - When `include_file_sets` is `true`, writes a portable bundle (`file_sets` + `join_rules`)
+///   directly compatible with `local_overrides.json`.
+pub fn export_rules_impl(
+    config_dir: Option<&str>,
+    destination_path: &str,
+    rule_names: &[String],
+    include_file_sets: bool,
+) -> Result<String, String> {
+    let dest_trimmed = destination_path.trim();
+    if dest_trimmed.is_empty() {
+        return Err("Export destination path cannot be empty.".to_string());
+    }
+
+    let workspace = crate::config::load_workspace_config_from_dir(config_dir)?;
+    let selected_rules: Vec<JoinRule> = if rule_names.is_empty() {
+        workspace.join_rules
+    } else {
+        let wanted: std::collections::HashSet<&str> =
+            rule_names.iter().map(String::as_str).collect();
+        workspace
+            .join_rules
+            .into_iter()
+            .filter(|r| wanted.contains(r.name.as_str()))
+            .collect()
+    };
+
+    if selected_rules.is_empty() {
+        return Err("No matching join rules found to export.".to_string());
+    }
+
+    let dest = std::path::Path::new(dest_trimmed);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating export directory: {}", e))?;
+        }
+    }
+
+    let serialized = if include_file_sets {
+        let bundle = LocalOverridesFile {
+            version: 2,
+            file_sets: workspace.file_sets.file_sets,
+            join_rules: selected_rules,
+        };
+        serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("Failed serializing config bundle: {}", e))?
+    } else {
+        let file_data = JoinRulesFile {
+            version: 2,
+            join_rules: selected_rules,
+        };
+        serde_json::to_string_pretty(&file_data)
+            .map_err(|e| format!("Failed serializing join rules: {}", e))?
+    };
+
+    fs::write(dest, format!("{serialized}\n"))
+        .map_err(|e| format!("Failed writing export file {}: {}", dest.display(), e))?;
+
+    Ok(dest.to_string_lossy().to_string())
 }

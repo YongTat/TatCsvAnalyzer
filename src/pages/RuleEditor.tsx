@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowRight,
   Copy,
+  Download,
   FilePenLine,
   GitBranch,
   Link2,
@@ -21,6 +23,7 @@ import {
 
 interface RuleEditorProps {
   workspace: WorkspaceConfigPayload | null;
+  activeFileSet: string | null;
   folderCsvs: FolderCsvEntry[];
   onConfigReload: () => Promise<void>;
 }
@@ -75,6 +78,7 @@ function parseCsvList(raw: string): string[] {
 
 export const RuleEditor: React.FC<RuleEditorProps> = ({
   workspace,
+  activeFileSet,
   folderCsvs,
   onConfigReload,
 }) => {
@@ -83,7 +87,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     () => (workspace ? Object.keys(workspace.file_sets.file_sets) : []),
     [workspace]
   );
-  const defaultFs = fileSetNames[0] ?? "Primary";
+  const defaultFs = activeFileSet || fileSetNames[0] || "Primary";
 
   const [editorMode, setEditorMode] = useState<"single" | "chain">("single");
   const [searchTerm, setSearchTerm] = useState("");
@@ -466,6 +470,35 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     }
   };
 
+  const handleExportRules = async (
+    ruleNamesToExport: string[],
+    includeFileSets: boolean,
+    defaultFilename: string
+  ) => {
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const destination = await save({
+        title: includeFileSets
+          ? "Export Config Bundle (file_sets + join_rules)"
+          : "Export Join Rules (.json)",
+        defaultPath: defaultFilename,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!destination) return;
+
+      const savedPath = await invoke<string>("export_rules", {
+        configDir: workspace?.config_dir ?? null,
+        destinationPath: destination,
+        ruleNames: ruleNamesToExport,
+        includeFileSets,
+      });
+      setStatusMsg(`Exported rules to ${savedPath}`);
+    } catch (err) {
+      setError(`Export failed: ${String(err)}`);
+    }
+  };
+
   const renderEndpointEditor = (
     label: string,
     ep: EndpointDraft,
@@ -600,7 +633,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
 
         <div
           className="row-flex"
-          style={{ marginBottom: 12, flexWrap: "nowrap" }}
+          style={{ marginBottom: 10, flexWrap: "nowrap" }}
         >
           <Search size={14} className="muted" />
           <input
@@ -609,6 +642,31 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="Filter rules by name or output..."
           />
+        </div>
+
+        <div className="row-flex" style={{ marginBottom: 12, gap: 6 }}>
+          <button
+            className="btn btn-sm"
+            style={{ flex: 1, justifyContent: "center" }}
+            disabled={rules.length === 0}
+            title="Export all configured join rules as join_rules.json"
+            onClick={() =>
+              handleExportRules([], false, "join_rules_export.json")
+            }
+          >
+            <Download size={12} /> Export All Rules
+          </button>
+          <button
+            className="btn btn-sm"
+            style={{ flex: 1, justifyContent: "center" }}
+            disabled={rules.length === 0}
+            title="Export file_sets + join_rules as a portable local_overrides.json bundle"
+            onClick={() =>
+              handleExportRules([], true, "tat_config_bundle.json")
+            }
+          >
+            <Download size={12} /> Export Bundle
+          </button>
         </div>
 
         {filteredRules.length === 0 ? (
@@ -1211,13 +1269,29 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
               </div>
               <div className="row-flex">
                 {originalName && (
-                  <button
-                    className="btn btn-sm"
-                    disabled={saving}
-                    onClick={() => handleDelete(originalName)}
-                  >
-                    <Trash2 size={14} /> Delete
-                  </button>
+                  <>
+                    <button
+                      className="btn btn-sm"
+                      disabled={saving}
+                      title="Export only this rule as JSON"
+                      onClick={() =>
+                        handleExportRules(
+                          [originalName],
+                          false,
+                          `${originalName}.json`
+                        )
+                      }
+                    >
+                      <Download size={14} /> Export
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      disabled={saving}
+                      onClick={() => handleDelete(originalName)}
+                    >
+                      <Trash2 size={14} /> Delete
+                    </button>
+                  </>
                 )}
                 <button
                   className="btn btn-sm"

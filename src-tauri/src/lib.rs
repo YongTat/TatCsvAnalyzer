@@ -8,13 +8,15 @@ use config::{
     upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
 };
 use engine::{
-    cache_csv_to_parquet_impl, execute_join_pipeline_impl, export_result_impl,
-    get_result_page_impl, PipelineRunSummary, PreviewPage,
+    cache_csv_to_parquet_impl, execute_join_pipeline_with_folder_impl, export_result_impl,
+    get_result_chart_data_impl, get_result_page_impl, ChartSeriesPayload, PipelineRunSummary,
+    PreviewPage,
 };
-use precheck::{run_precheck_impl, PrecheckReport};
+use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
-    delete_join_rule_impl, generate_rule_from_sql_impl, save_generated_rule_impl,
-    save_rule_chain_impl, upsert_join_rule_impl, DraftJoinRule,
+    delete_join_rule_impl, export_rules_impl, generate_rule_chain_from_sql_impl,
+    generate_rule_from_sql_impl, save_generated_rule_impl, save_rule_chain_impl,
+    upsert_join_rule_impl, DraftJoinChain, DraftJoinRule,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -61,10 +63,16 @@ async fn load_workspace_config(
 async fn run_precheck(
     config_dir: Option<String>,
     active_file_set: String,
+    folder_path: Option<String>,
     slot_file_map: HashMap<String, String>,
 ) -> Result<Vec<PrecheckReport>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_precheck_impl(config_dir.as_deref(), &active_file_set, &slot_file_map)
+        run_precheck_with_folder_impl(
+            config_dir.as_deref(),
+            &active_file_set,
+            folder_path.as_deref(),
+            &slot_file_map,
+        )
     })
     .await
     .map_err(|e| format!("Worker task failed: {}", e))?
@@ -81,14 +89,16 @@ async fn cache_csv_to_parquet(csv_path: String, cache_key: String) -> Result<Str
 async fn execute_join_pipeline(
     config_dir: Option<String>,
     active_file_set: String,
+    folder_path: Option<String>,
     slot_file_map: HashMap<String, String>,
     rule_names: Vec<String>,
     use_parquet_cache: bool,
 ) -> Result<PipelineRunSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        execute_join_pipeline_impl(
+        execute_join_pipeline_with_folder_impl(
             config_dir.as_deref(),
             &active_file_set,
+            folder_path.as_deref(),
             &slot_file_map,
             &rule_names,
             use_parquet_cache,
@@ -110,6 +120,29 @@ async fn get_result_page(
 }
 
 #[tauri::command]
+async fn get_result_chart_data(
+    result_id: String,
+    chart_type: String,
+    x_column: String,
+    y_column: Option<String>,
+    aggregation: String,
+    max_points: usize,
+) -> Result<ChartSeriesPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_result_chart_data_impl(
+            &result_id,
+            &chart_type,
+            &x_column,
+            y_column.as_deref(),
+            &aggregation,
+            max_points,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
 async fn export_result(
     result_id: String,
     destination_path: String,
@@ -125,6 +158,16 @@ async fn export_result(
 #[tauri::command]
 async fn generate_rule_from_sql(sql: String, dialect: String) -> Result<DraftJoinRule, String> {
     tauri::async_runtime::spawn_blocking(move || generate_rule_from_sql_impl(&sql, &dialect))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn generate_rule_chain_from_sql(
+    sql: String,
+    dialect: String,
+) -> Result<DraftJoinChain, String> {
+    tauri::async_runtime::spawn_blocking(move || generate_rule_chain_from_sql_impl(&sql, &dialect))
         .await
         .map_err(|e| format!("Worker task failed: {}", e))?
 }
@@ -183,6 +226,25 @@ async fn save_rule_chain(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn export_rules(
+    config_dir: Option<String>,
+    destination_path: String,
+    rule_names: Vec<String>,
+    include_file_sets: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_rules_impl(
+            config_dir.as_deref(),
+            &destination_path,
+            &rule_names,
+            include_file_sets,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -197,12 +259,15 @@ pub fn run() {
             cache_csv_to_parquet,
             execute_join_pipeline,
             get_result_page,
+            get_result_chart_data,
             export_result,
             generate_rule_from_sql,
+            generate_rule_chain_from_sql,
             save_generated_rule,
             upsert_join_rule,
             delete_join_rule,
-            save_rule_chain
+            save_rule_chain,
+            export_rules
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatCsvAnalyser");

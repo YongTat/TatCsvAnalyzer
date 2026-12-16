@@ -1,7 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, Download, Layers, Play } from "lucide-react";
+import {
+  BarChart3,
+  CheckCircle2,
+  Download,
+  Layers,
+  Play,
+  Table2,
+} from "lucide-react";
+import { ResultQuickChart } from "../components/ResultQuickChart";
 import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
 import {
   PipelineRunSummary,
@@ -30,6 +38,7 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
   const [previewPage, setPreviewPage] = useState<PreviewPage | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [pageLimit, setPageLimit] = useState<number>(100);
+  const [viewMode, setViewMode] = useState<"table" | "chart">("table");
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -75,6 +84,7 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
       const res = await invoke<PipelineRunSummary>("execute_join_pipeline", {
         configDir: workspace?.config_dir ?? null,
         activeFileSet: session.active_file_set,
+        folderPath: session.folder_path ?? null,
         slotFileMap: session.slot_files,
         ruleNames: selectedRuleNames,
         useParquetCache,
@@ -219,7 +229,23 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
       {summary && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Step Execution Status</h2>
+            <div className="row-flex">
+              <h2 className="card-title">Step Execution Status</h2>
+              <div className="row-flex" style={{ gap: 4 }}>
+                <button
+                  className={`btn btn-sm ${viewMode === "table" ? "btn-primary" : ""}`}
+                  onClick={() => setViewMode("table")}
+                >
+                  <Table2 size={13} /> Table Preview
+                </button>
+                <button
+                  className={`btn btn-sm ${viewMode === "chart" ? "btn-primary" : ""}`}
+                  onClick={() => setViewMode("chart")}
+                >
+                  <BarChart3 size={13} /> Quick Chart
+                </button>
+              </div>
+            </div>
             <div className="row-flex">
               <button
                 className="btn btn-sm"
@@ -260,21 +286,31 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
             })}
           </div>
 
-          <VirtualPreviewTable
-            page={previewPage}
-            loading={pageLoading}
-            onPageChange={(nextOffset) => {
-              if (activeResultId) {
-                fetchPage(activeResultId, nextOffset, pageLimit);
+          {viewMode === "table" ? (
+            <VirtualPreviewTable
+              page={previewPage}
+              loading={pageLoading}
+              onPageChange={(nextOffset) => {
+                if (activeResultId) {
+                  fetchPage(activeResultId, nextOffset, pageLimit);
+                }
+              }}
+              onLimitChange={(nextLimit) => {
+                setPageLimit(nextLimit);
+                if (activeResultId) {
+                  fetchPage(activeResultId, 0, nextLimit);
+                }
+              }}
+            />
+          ) : (
+            <ResultQuickChart
+              resultId={activeResultId}
+              columns={
+                summary.steps.find((s) => s.result_id === activeResultId)
+                  ?.columns ?? summary.final_columns
               }
-            }}
-            onLimitChange={(nextLimit) => {
-              setPageLimit(nextLimit);
-              if (activeResultId) {
-                fetchPage(activeResultId, 0, nextLimit);
-              }
-            }}
-          />
+            />
+          )}
         </div>
       )}
     </div>

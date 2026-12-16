@@ -1,6 +1,6 @@
 use crate::config::{
-    load_workspace_config_from_dir, resolve_cache_dir, resolve_slot_file_path, JoinEndpoint,
-    JoinRule,
+    load_workspace_config_from_dir, resolve_cache_dir, resolve_slot_file_path_with_folder,
+    JoinEndpoint, JoinRule,
 };
 use crate::precheck::normalized_key_expr;
 use polars::prelude::*;
@@ -118,6 +118,7 @@ fn parse_join_type(raw: &str) -> Result<JoinType, String> {
 
 fn load_endpoint_lazy(
     endpoint: &JoinEndpoint,
+    folder_path: Option<&str>,
     slot_file_map: &HashMap<String, String>,
     intermediates: &HashMap<String, PathBuf>,
     use_parquet_cache: bool,
@@ -136,20 +137,22 @@ fn load_endpoint_lazy(
 
     let fs_name = endpoint.file_set.as_deref().unwrap_or_default();
     let slot_name = endpoint.slot.as_deref().unwrap_or_default();
-    let csv_path = resolve_slot_file_path(slot_file_map, fs_name, slot_name).ok_or_else(|| {
-        format!(
-            "No CSV file assigned for slot '{}.{}'",
-            fs_name, slot_name
-        )
-    })?;
+    let csv_path =
+        resolve_slot_file_path_with_folder(slot_file_map, folder_path, fs_name, slot_name)
+            .ok_or_else(|| {
+                format!(
+                    "No CSV file found for slot '{}.{}' (not assigned and '{}.csv' not found in working folder)",
+                    fs_name, slot_name, slot_name
+                )
+            })?;
 
     if use_parquet_cache {
         let cache_key = format!("{}_{}", fs_name, slot_name);
-        let parquet_path = cache_csv_to_parquet_impl(csv_path, &cache_key)?;
+        let parquet_path = cache_csv_to_parquet_impl(&csv_path, &cache_key)?;
         LazyFrame::scan_parquet(PathBuf::from(parquet_path), ScanArgsParquet::default())
             .map_err(|e| format!("Failed to scan cached parquet for '{}.{}': {}", fs_name, slot_name, e))
     } else {
-        LazyCsvReader::new(csv_path)
+        LazyCsvReader::new(&csv_path)
             .with_has_header(true)
             .with_infer_schema_length(Some(1000))
             .finish()
@@ -208,11 +211,30 @@ fn resolve_rules_to_run<'a>(
         .collect())
 }
 
-/// Executes selected JoinRule steps sequentially via Polars LazyFrame,
-/// storing intermediate outputs by `save_as` name and writing materialized results to `.parquet`.
+/// Executes selected JoinRule steps sequentially via Polars LazyFrame using explicit slot bindings.
 pub fn execute_join_pipeline_impl(
     config_dir: Option<&str>,
     active_file_set: &str,
+    slot_file_map: &HashMap<String, String>,
+    rule_names: &[String],
+    use_parquet_cache: bool,
+) -> Result<PipelineRunSummary, String> {
+    execute_join_pipeline_with_folder_impl(
+        config_dir,
+        active_file_set,
+        None,
+        slot_file_map,
+        rule_names,
+        use_parquet_cache,
+    )
+}
+
+/// Executes selected JoinRule steps sequentially via Polars LazyFrame,
+/// resolving explicit slot bindings first and falling back to `<folder_path>/<slot>.csv`.
+pub fn execute_join_pipeline_with_folder_impl(
+    config_dir: Option<&str>,
+    active_file_set: &str,
+    folder_path: Option<&str>,
     slot_file_map: &HashMap<String, String>,
     rule_names: &[String],
     use_parquet_cache: bool,
@@ -223,9 +245,15 @@ pub fn execute_join_pipeline_impl(
                 .to_string(),
         );
     }
-    if slot_file_map.values().all(|v| v.trim().is_empty()) {
+    let has_folder = folder_path
+        .map(str::trim)
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let has_explicit_files = slot_file_map.values().any(|v| !v.trim().is_empty());
+    if !has_folder && !has_explicit_files {
         return Err(
-            "Pre-read gate blocked: assign CSV files before running join pipeline.".to_string(),
+            "Pre-read gate blocked: select a working folder or assign CSV files before running join pipeline."
+                .to_string(),
         );
     }
 
@@ -241,10 +269,20 @@ pub fn execute_join_pipeline_impl(
 
     for rule in rules_to_run {
         let start = std::time::Instant::now();
-        let left_lf =
-            load_endpoint_lazy(&rule.left, slot_file_map, &intermediates, use_parquet_cache)?;
-        let right_lf =
-            load_endpoint_lazy(&rule.right, slot_file_map, &intermediates, use_parquet_cache)?;
+        let left_lf = load_endpoint_lazy(
+            &rule.left,
+            folder_path,
+            slot_file_map,
+            &intermediates,
+            use_parquet_cache,
+        )?;
+        let right_lf = load_endpoint_lazy(
+            &rule.right,
+            folder_path,
+            slot_file_map,
+            &intermediates,
+            use_parquet_cache,
+        )?;
 
         let left_key_exprs: Vec<Expr> = rule
             .keys
@@ -536,4 +574,245 @@ pub fn export_result_impl(
     }
 
     Ok(dest.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChartPoint {
+    pub label: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChartSeriesPayload {
+    pub chart_type: String,
+    pub x_column: String,
+    pub y_column: Option<String>,
+    pub aggregation: String,
+    pub points: Vec<ChartPoint>,
+    pub total_groups: usize,
+}
+
+fn any_value_to_f64(val: &AnyValue) -> Option<f64> {
+    match val {
+        AnyValue::Float64(v) if v.is_finite() => Some(*v),
+        AnyValue::Float32(v) if v.is_finite() => Some(*v as f64),
+        AnyValue::Int64(v) => Some(*v as f64),
+        AnyValue::Int32(v) => Some(*v as f64),
+        AnyValue::UInt64(v) => Some(*v as f64),
+        AnyValue::UInt32(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+/// Computes aggregated chart data (`bar`, `line`, or `histogram`) directly in Polars
+/// over the full materialized `.parquet` result so large datasets never flood the UI.
+pub fn get_result_chart_data_impl(
+    result_id: &str,
+    chart_type: &str,
+    x_column: &str,
+    y_column: Option<&str>,
+    aggregation: &str,
+    max_points: usize,
+) -> Result<ChartSeriesPayload, String> {
+    let path = lookup_result_path(result_id)?;
+    let chart_kind = chart_type.trim().to_ascii_lowercase();
+    let agg_kind = aggregation.trim().to_ascii_lowercase();
+    let x_col = x_column.trim();
+    if x_col.is_empty() {
+        return Err("X / Group column must be selected.".to_string());
+    }
+    let limit = max_points.clamp(2, 100);
+
+    if chart_kind == "histogram" {
+        let stats_df = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+            .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?
+            .select([
+                col(x_col).cast(DataType::Float64).min().alias("__min"),
+                col(x_col).cast(DataType::Float64).max().alias("__max"),
+                col(x_col).cast(DataType::Float64).count().alias("__cnt"),
+            ])
+            .collect()
+            .map_err(|e| {
+                format!(
+                    "Failed computing histogram range on '{}': {}",
+                    x_col, e
+                )
+            })?;
+
+        let min_v = stats_df
+            .column("__min")
+            .ok()
+            .and_then(|c| c.get(0).ok())
+            .and_then(|v| any_value_to_f64(&v));
+        let max_v = stats_df
+            .column("__max")
+            .ok()
+            .and_then(|c| c.get(0).ok())
+            .and_then(|v| any_value_to_f64(&v));
+        let count_v = stats_df
+            .column("__cnt")
+            .ok()
+            .and_then(|c| c.get(0).ok())
+            .and_then(|v| any_value_to_f64(&v))
+            .unwrap_or(0.0);
+
+        let (Some(min_val), Some(max_val)) = (min_v, max_v) else {
+            return Err(format!(
+                "Column '{}' has no numeric values for a histogram.",
+                x_col
+            ));
+        };
+
+        if (max_val - min_val).abs() < f64::EPSILON {
+            return Ok(ChartSeriesPayload {
+                chart_type: "histogram".to_string(),
+                x_column: x_col.to_string(),
+                y_column: None,
+                aggregation: "count".to_string(),
+                points: vec![ChartPoint {
+                    label: format!("{:.2}", min_val),
+                    value: count_v,
+                }],
+                total_groups: 1,
+            });
+        }
+
+        let bins = limit.clamp(4, 40);
+        let width = (max_val - min_val) / (bins as f64);
+
+        let binned_df = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+            .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?
+            .select([col(x_col).cast(DataType::Float64).alias("__val")])
+            .filter(col("__val").is_not_null())
+            .with_column(
+                ((col("__val") - lit(min_val)) / lit(width))
+                    .cast(DataType::Int64)
+                    .alias("__bin"),
+            )
+            .group_by([col("__bin")])
+            .agg([len().alias("__cnt")])
+            .collect()
+            .map_err(|e| format!("Failed computing histogram bins: {}", e))?;
+
+        let mut counts = vec![0.0_f64; bins];
+        let bin_col = binned_df.column("__bin").map_err(|e| e.to_string())?;
+        let cnt_col = binned_df.column("__cnt").map_err(|e| e.to_string())?;
+
+        for i in 0..binned_df.height() {
+            if let (Ok(b_val), Ok(c_val)) = (bin_col.get(i), cnt_col.get(i)) {
+                let raw_bin = any_value_to_f64(&b_val).unwrap_or(0.0) as i64;
+                let idx = raw_bin.clamp(0, (bins - 1) as i64) as usize;
+                counts[idx] += any_value_to_f64(&c_val).unwrap_or(0.0);
+            }
+        }
+
+        let points: Vec<ChartPoint> = (0..bins)
+            .map(|i| {
+                let lo = min_val + (i as f64) * width;
+                let hi = min_val + ((i + 1) as f64) * width;
+                ChartPoint {
+                    label: format!("{:.1}–{:.1}", lo, hi),
+                    value: counts[i],
+                }
+            })
+            .collect();
+
+        return Ok(ChartSeriesPayload {
+            chart_type: "histogram".to_string(),
+            x_column: x_col.to_string(),
+            y_column: None,
+            aggregation: "count".to_string(),
+            points,
+            total_groups: bins,
+        });
+    }
+
+    let y_col_trimmed = y_column.map(str::trim).filter(|s| !s.is_empty());
+    let agg_expr = match agg_kind.as_str() {
+        "count" => len().cast(DataType::Float64).alias("__y"),
+        "sum" => {
+            let y = y_col_trimmed.ok_or_else(|| "Select a Y column for Sum.".to_string())?;
+            col(y).cast(DataType::Float64).sum().alias("__y")
+        }
+        "mean" => {
+            let y = y_col_trimmed.ok_or_else(|| "Select a Y column for Mean.".to_string())?;
+            col(y).cast(DataType::Float64).mean().alias("__y")
+        }
+        "min" => {
+            let y = y_col_trimmed.ok_or_else(|| "Select a Y column for Min.".to_string())?;
+            col(y).cast(DataType::Float64).min().alias("__y")
+        }
+        "max" => {
+            let y = y_col_trimmed.ok_or_else(|| "Select a Y column for Max.".to_string())?;
+            col(y).cast(DataType::Float64).max().alias("__y")
+        }
+        other => {
+            return Err(format!(
+                "Unsupported aggregation '{}'. Expected count, sum, mean, min, or max.",
+                other
+            ))
+        }
+    };
+
+    let grouped = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?
+        .with_column(
+            col(x_col)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias("__x"),
+        )
+        .group_by([col("__x")])
+        .agg([agg_expr]);
+
+    let sorted = if chart_kind == "line" {
+        grouped.sort(["__x"], SortMultipleOptions::default())
+    } else {
+        grouped.sort(
+            ["__y"],
+            SortMultipleOptions::default().with_order_descending(true),
+        )
+    };
+
+    let df = sorted
+        .collect()
+        .map_err(|e| format!("Failed aggregating chart data: {}", e))?;
+
+    let total_groups = df.height();
+    let take_n = total_groups.min(limit);
+    let x_series = df.column("__x").map_err(|e| e.to_string())?;
+    let y_series = df.column("__y").map_err(|e| e.to_string())?;
+
+    let mut points = Vec::with_capacity(take_n);
+    for i in 0..take_n {
+        let label = match x_series.get(i).map_err(|e| e.to_string())? {
+            AnyValue::String(s) => s.to_string(),
+            AnyValue::StringOwned(s) => s.to_string(),
+            AnyValue::Null => "<NULL>".to_string(),
+            other => other.to_string(),
+        };
+        let value = y_series
+            .get(i)
+            .ok()
+            .and_then(|v| any_value_to_f64(&v))
+            .unwrap_or(0.0);
+        points.push(ChartPoint { label, value });
+    }
+
+    Ok(ChartSeriesPayload {
+        chart_type: if chart_kind == "line" {
+            "line".to_string()
+        } else {
+            "bar".to_string()
+        },
+        x_column: x_col.to_string(),
+        y_column: if agg_kind == "count" {
+            None
+        } else {
+            y_col_trimmed.map(ToString::to_string)
+        },
+        aggregation: agg_kind,
+        points,
+        total_groups,
+    })
 }

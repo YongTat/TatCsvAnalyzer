@@ -469,6 +469,54 @@ pub fn resolve_slot_file_path<'a>(
         .filter(|s| !s.is_empty())
 }
 
+/// Resolves a slot's CSV path: checks explicit `slot_file_map` bindings first,
+/// then falls back to `<folder_path>/<slot>.csv` (case-insensitive) inside the
+/// confirmed working folder so all CSVs in the selected workspace work seamlessly.
+pub fn resolve_slot_file_path_with_folder(
+    slot_file_map: &HashMap<String, String>,
+    folder_path: Option<&str>,
+    file_set: &str,
+    slot: &str,
+) -> Option<String> {
+    if let Some(explicit) = resolve_slot_file_path(slot_file_map, file_set, slot) {
+        return Some(explicit.to_string());
+    }
+    let folder = folder_path.map(str::trim).filter(|s| !s.is_empty())?;
+    let dir = Path::new(folder);
+    if !dir.is_dir() {
+        return None;
+    }
+    let direct = dir.join(format!("{slot}.csv"));
+    if direct.is_file() {
+        return Some(direct.to_string_lossy().to_string());
+    }
+    // Case-insensitive stem fallback for Windows/mixed-case CSV filenames
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_csv = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+        if !is_csv {
+            continue;
+        }
+        let stem_matches = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case(slot))
+            .unwrap_or(false);
+        if stem_matches {
+            return Some(path.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
 /// Helper to read CSV header columns without scanning the entire file.
 pub fn read_csv_headers(path: &Path) -> Result<Vec<String>, String> {
     if !path.is_file() {

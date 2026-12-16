@@ -2,15 +2,17 @@ import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
+  ArrowRight,
   Code2,
   Copy,
+  GitBranch,
   Plus,
   Save,
   Trash2,
   Wand2,
 } from "lucide-react";
 import {
-  DraftJoinRule,
+  DraftJoinChain,
   FolderCsvEntry,
   JoinKeySpec,
   JoinRule,
@@ -19,17 +21,45 @@ import {
 
 interface RuleGeneratorProps {
   workspace: WorkspaceConfigPayload | null;
+  activeFileSet: string | null;
   folderCsvs: FolderCsvEntry[];
   onConfigReload: () => Promise<void>;
 }
 
-const SAMPLE_SQL = `SELECT o.order_id, o.batch_id, o.item_id, o.amount, c.category, c.unit_limit
+interface EditableSqlStep {
+  name: string;
+  description: string;
+  save_as: string;
+  join_type: string;
+  left_from_output: string;
+  left_file_set: string;
+  left_slot: string;
+  left_alias: string;
+  right_file_set: string;
+  right_slot: string;
+  right_alias: string;
+  keys: JoinKeySpec[];
+  left_select_cols: string;
+  right_select_cols: string;
+}
+
+const SAMPLE_SQL = `SELECT o.order_id, o.batch_id, o.item_id, o.amount, m.region, c.category, c.unit_limit
 FROM orders o
+LEFT JOIN order_meta m
+  ON TRIM(o.order_id) = TRIM(m.order_id)
 LEFT JOIN item_catalog c
   ON TRIM(o.item_id) = TRIM(c.item_id)`;
 
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   workspace,
+  activeFileSet,
   folderCsvs,
   onConfigReload,
 }) => {
@@ -37,6 +67,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     () => (workspace ? Object.keys(workspace.file_sets.file_sets) : []),
     [workspace]
   );
+  const preferredFs = activeFileSet || fileSetNames[0] || "";
 
   const [sql, setSql] = useState<string>(SAMPLE_SQL);
   const [dialect, setDialect] = useState<"oracle" | "generic">("oracle");
@@ -44,113 +75,131 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-
-  const [ruleName, setRuleName] = useState<string>("");
-  const [description, setDescription] = useState<string>("");
-  const [saveAs, setSaveAs] = useState<string>("");
-  const [joinType, setJoinType] = useState<string>("left");
-  const [leftFileSet, setLeftFileSet] = useState<string>(
-    fileSetNames[0] ?? ""
-  );
-  const [leftSlot, setLeftSlot] = useState<string>("");
-  const [leftAlias, setLeftAlias] = useState<string>("l");
-  const [rightFileSet, setRightFileSet] = useState<string>(
-    fileSetNames[fileSetNames.length - 1] ?? ""
-  );
-  const [rightSlot, setRightSlot] = useState<string>("");
-  const [rightAlias, setRightAlias] = useState<string>("r");
-  const [keys, setKeys] = useState<JoinKeySpec[]>([]);
-  const [leftSelectCols, setLeftSelectCols] = useState<string>("");
-  const [rightSelectCols, setRightSelectCols] = useState<string>("");
   const [warnings, setWarnings] = useState<string[]>([]);
 
-  const parseCsvList = (raw: string): string[] =>
-    raw
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+  const [steps, setSteps] = useState<EditableSqlStep[]>([
+    {
+      name: "",
+      description: "",
+      save_as: "",
+      join_type: "left",
+      left_from_output: "",
+      left_file_set: preferredFs,
+      left_slot: "",
+      left_alias: "l",
+      right_file_set: preferredFs,
+      right_slot: "",
+      right_alias: "r",
+      keys: [],
+      left_select_cols: "",
+      right_select_cols: "",
+    },
+  ]);
+  const [activeStepIdx, setActiveStepIdx] = useState<number>(0);
 
-  const generatedRule: JoinRule = useMemo(
-    () => ({
-      name: ruleName || "new_join_rule",
-      description,
-      left: {
-        file_set: leftFileSet,
-        slot: leftSlot,
-        alias: leftAlias || undefined,
-      },
-      right: {
-        file_set: rightFileSet,
-        slot: rightSlot,
-        alias: rightAlias || undefined,
-      },
-      keys,
-      join_type: joinType,
-      select_columns: {
-        left: parseCsvList(leftSelectCols),
-        right: parseCsvList(rightSelectCols),
-      },
-      precheck: {
-        check_missing_columns: true,
-        flag_unmatched_left_keys: true,
-        flag_duplicate_right_keys: true,
-        sample_limit: 25,
-      },
-      save_as: saveAs.trim() ? saveAs.trim() : null,
-    }),
-    [
-      ruleName,
-      description,
-      leftFileSet,
-      leftSlot,
-      leftAlias,
-      rightFileSet,
-      rightSlot,
-      rightAlias,
-      keys,
-      joinType,
-      leftSelectCols,
-      rightSelectCols,
-      saveAs,
-    ]
+  const generatedRules: JoinRule[] = useMemo(
+    () =>
+      steps.map((st, idx) => {
+        const useFromOut = st.left_from_output.trim().length > 0;
+        return {
+          name: st.name.trim() || `new_join_rule_step${idx + 1}`,
+          description: st.description.trim(),
+          left: useFromOut
+            ? {
+                from_output: st.left_from_output.trim(),
+                alias: st.left_alias.trim() || undefined,
+              }
+            : {
+                file_set: st.left_file_set.trim(),
+                slot: st.left_slot.trim(),
+                alias: st.left_alias.trim() || undefined,
+              },
+          right: {
+            file_set: st.right_file_set.trim(),
+            slot: st.right_slot.trim(),
+            alias: st.right_alias.trim() || undefined,
+          },
+          keys: st.keys,
+          join_type: st.join_type,
+          select_columns: {
+            left: parseCsvList(st.left_select_cols),
+            right: parseCsvList(st.right_select_cols),
+          },
+          precheck: {
+            check_missing_columns: true,
+            flag_unmatched_left_keys: true,
+            flag_duplicate_right_keys: true,
+            sample_limit: 25,
+          },
+          save_as: st.save_as.trim() ? st.save_as.trim() : null,
+        };
+      }),
+    [steps]
   );
 
+  const isMultiStep = steps.length > 1;
   const formattedJson = useMemo(
-    () => JSON.stringify(generatedRule, null, 2),
-    [generatedRule]
+    () =>
+      JSON.stringify(
+        isMultiStep ? generatedRules : generatedRules[0],
+        null,
+        2
+      ),
+    [generatedRules, isMultiStep]
   );
+
+  const currentStep = steps[activeStepIdx] ?? steps[0];
+
+  const updateCurrentStep = (patch: Partial<EditableSqlStep>) => {
+    setSteps((prev) =>
+      prev.map((st, idx) => (idx === activeStepIdx ? { ...st, ...patch } : st))
+    );
+  };
 
   const handleParseSql = async () => {
     setParsing(true);
     setError(null);
     setStatusMsg(null);
     try {
-      const draft = await invoke<DraftJoinRule>("generate_rule_from_sql", {
-        sql,
-        dialect,
-      });
-      setRuleName(draft.name);
-      setDescription(draft.description);
-      setLeftAlias(draft.left_alias);
-      setRightAlias(draft.right_alias);
-      setLeftFileSet(
-        fileSetNames.includes(draft.left_file_set)
-          ? draft.left_file_set
-          : fileSetNames[0] ?? draft.left_file_set
+      const chain = await invoke<DraftJoinChain>(
+        "generate_rule_chain_from_sql",
+        {
+          sql,
+          dialect,
+        }
       );
-      setLeftSlot(draft.left_slot);
-      setRightFileSet(
-        fileSetNames.includes(draft.right_file_set)
-          ? draft.right_file_set
-          : fileSetNames[fileSetNames.length - 1] ?? draft.right_file_set
+
+      const mapped: EditableSqlStep[] = chain.steps.map((draft) => ({
+        name: draft.name,
+        description: draft.description,
+        save_as: draft.save_as ?? "",
+        join_type: draft.join_type,
+        left_from_output: draft.left_from_output ?? "",
+        left_file_set:
+          draft.left_file_set && fileSetNames.includes(draft.left_file_set)
+            ? draft.left_file_set
+            : preferredFs,
+        left_slot: draft.left_slot,
+        left_alias: draft.left_alias,
+        right_file_set:
+          draft.right_file_set && fileSetNames.includes(draft.right_file_set)
+            ? draft.right_file_set
+            : preferredFs,
+        right_slot: draft.right_slot,
+        right_alias: draft.right_alias,
+        keys: draft.keys,
+        left_select_cols: draft.selected_columns.left.join(", "),
+        right_select_cols: draft.selected_columns.right.join(", "),
+      }));
+
+      setSteps(mapped);
+      setActiveStepIdx(0);
+      setWarnings(chain.warnings);
+      setStatusMsg(
+        mapped.length > 1
+          ? `Parsed ${mapped.length + 1}-table SQL into a ${mapped.length}-step chained join pipeline.`
+          : "SQL parsed into draft join rule."
       );
-      setRightSlot(draft.right_slot);
-      setKeys(draft.keys);
-      setJoinType(draft.join_type);
-      setLeftSelectCols(draft.selected_columns.left.join(", "));
-      setRightSelectCols(draft.selected_columns.right.join(", "));
-      setWarnings(draft.warnings);
-      setStatusMsg("SQL parsed into draft join rule.");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -167,20 +216,34 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     }
   };
 
-  const handleSaveRule = async (
+  const handleSave = async (
     targetFile: "join_rules.json" | "local_overrides.json"
   ) => {
     setSaving(true);
     setError(null);
     setStatusMsg(null);
     try {
-      await invoke("save_generated_rule", {
-        configDir: workspace?.config_dir ?? null,
-        ruleJson: generatedRule,
-        targetFile,
-      });
-      await onConfigReload();
-      setStatusMsg(`Saved rule '${generatedRule.name}' to ${targetFile}.`);
+      if (isMultiStep) {
+        const count = await invoke<number>("save_rule_chain", {
+          configDir: workspace?.config_dir ?? null,
+          rulesJson: generatedRules,
+          targetFile,
+        });
+        await onConfigReload();
+        setStatusMsg(
+          `Saved ${count}-step chain (${count + 1} tables) to ${targetFile}.`
+        );
+      } else {
+        await invoke("save_generated_rule", {
+          configDir: workspace?.config_dir ?? null,
+          ruleJson: generatedRules[0],
+          targetFile,
+        });
+        await onConfigReload();
+        setStatusMsg(
+          `Saved rule '${generatedRules[0].name}' to ${targetFile}.`
+        );
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -188,29 +251,43 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     }
   };
 
-  const updateKey = (idx: number, patch: Partial<JoinKeySpec>) => {
-    setKeys((prev) => prev.map((k, i) => (i === idx ? { ...k, ...patch } : k)));
+  const updateKey = (keyIdx: number, patch: Partial<JoinKeySpec>) => {
+    updateCurrentStep({
+      keys: currentStep.keys.map((k, i) =>
+        i === keyIdx ? { ...k, ...patch } : k
+      ),
+    });
   };
 
   const addKey = () => {
-    setKeys((prev) => [
-      ...prev,
-      { left: "", right: "", trim: true, case_insensitive: false },
-    ]);
+    updateCurrentStep({
+      keys: [
+        ...currentStep.keys,
+        { left: "", right: "", trim: true, case_insensitive: false },
+      ],
+    });
   };
 
-  const removeKey = (idx: number) => {
-    setKeys((prev) => prev.filter((_, i) => i !== idx));
+  const removeKey = (keyIdx: number) => {
+    updateCurrentStep({
+      keys: currentStep.keys.filter((_, i) => i !== keyIdx),
+    });
   };
 
   return (
     <div>
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">
-            <Code2 size={16} color="#38bdf8" />
-            SQL-to-Join Rule Generator
-          </h2>
+          <div>
+            <h2 className="card-title">
+              <Code2 size={16} color="#38bdf8" />
+              SQL-to-Join Rule Generator (2 or 3+ Tables)
+            </h2>
+            <div className="muted" style={{ fontSize: 12 }}>
+              Supports single joins and multi-table chained joins (
+              <code>FROM t1 JOIN t2 ON ... JOIN t3 ON ...</code>).
+            </div>
+          </div>
           <div className="row-flex">
             <select
               className="select"
@@ -237,9 +314,13 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         {folderCsvs.length > 0 && (
           <div style={{ marginBottom: 10 }}>
             <div className="field-label">
-              CSV Files in Working Folder ({folderCsvs.length}) — click to copy table name
+              CSV Files in Working Folder ({folderCsvs.length}) — click to copy
+              table name
             </div>
-            <div className="chip-list">
+            <div
+              className="chip-list"
+              style={{ maxHeight: 96, overflowY: "auto" }}
+            >
               {folderCsvs.map((f) => (
                 <button
                   key={f.path}
@@ -265,10 +346,10 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
 
         <textarea
           className="textarea"
-          rows={6}
+          rows={7}
           value={sql}
           onChange={(e) => setSql(e.target.value)}
-          placeholder="Paste a SELECT ... JOIN ... ON ... query here"
+          placeholder="Paste a SELECT ... FROM t1 JOIN t2 ON ... JOIN t3 ON ... query here"
         />
       </div>
 
@@ -292,10 +373,73 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         </div>
       )}
 
+      {/* Multi-step pipeline strip & step switcher when SQL has 3+ tables */}
+      {isMultiStep && (
+        <div className="card" style={{ padding: 14 }}>
+          <div
+            className="row-flex"
+            style={{ justifyContent: "space-between", marginBottom: 10 }}
+          >
+            <div className="row-flex" style={{ fontWeight: 700, fontSize: 13 }}>
+              <GitBranch size={15} color="#38bdf8" />
+              Parsed {steps.length + 1}-Table Chain ({steps.length} Steps)
+            </div>
+            <div className="row-flex" style={{ gap: 6 }}>
+              {steps.map((st, idx) => (
+                <button
+                  key={idx}
+                  className={`btn btn-sm ${idx === activeStepIdx ? "btn-primary" : ""}`}
+                  onClick={() => setActiveStepIdx(idx)}
+                >
+                  Step {idx + 1}: {st.right_slot || `Table ${idx + 2}`}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="row-flex" style={{ gap: 8 }}>
+            <span
+              className="chip"
+              style={{ border: "1px solid var(--accent)", fontWeight: 700 }}
+            >
+              1. {steps[0].left_slot || "Table 1"}
+            </span>
+            {steps.map((st, idx) => (
+              <React.Fragment key={idx}>
+                <span
+                  className="row-flex muted"
+                  style={{ gap: 4, fontSize: 11 }}
+                >
+                  <ArrowRight size={13} />
+                  {st.join_type.toUpperCase()}
+                </span>
+                <span
+                  className="chip"
+                  style={{
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    border:
+                      idx === activeStepIdx
+                        ? "1px solid var(--accent)"
+                        : undefined,
+                  }}
+                  onClick={() => setActiveStepIdx(idx)}
+                >
+                  {idx + 2}. {st.right_slot || `Table ${idx + 2}`}
+                </span>
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="grid-2">
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Rule Editor</h3>
+            <h3 className="card-title">
+              {isMultiStep
+                ? `Step ${activeStepIdx + 1} of ${steps.length} Editor`
+                : "Rule Editor"}
+            </h3>
           </div>
 
           <div className="grid-2" style={{ marginBottom: 10 }}>
@@ -303,16 +447,18 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               <label className="field-label">Rule Name</label>
               <input
                 className="input mono"
-                value={ruleName}
-                onChange={(e) => setRuleName(e.target.value)}
+                value={currentStep.name}
+                onChange={(e) => updateCurrentStep({ name: e.target.value })}
               />
             </div>
             <div>
               <label className="field-label">Join Type</label>
               <select
                 className="select"
-                value={joinType}
-                onChange={(e) => setJoinType(e.target.value)}
+                value={currentStep.join_type}
+                onChange={(e) =>
+                  updateCurrentStep({ join_type: e.target.value })
+                }
               >
                 <option value="left">left</option>
                 <option value="inner">inner</option>
@@ -329,48 +475,83 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               <label className="field-label">Description</label>
               <input
                 className="input"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                value={currentStep.description}
+                onChange={(e) =>
+                  updateCurrentStep({ description: e.target.value })
+                }
               />
             </div>
             <div>
               <label className="field-label">Save Output As (optional)</label>
               <input
                 className="input mono"
-                value={saveAs}
-                onChange={(e) => setSaveAs(e.target.value)}
+                value={currentStep.save_as}
+                onChange={(e) => updateCurrentStep({ save_as: e.target.value })}
                 placeholder="e.g. orders_enriched"
               />
             </div>
           </div>
 
-          <div className="grid-3" style={{ marginBottom: 10 }}>
-            <div>
-              <label className="field-label">Left File Set</label>
-              <input
-                className="input"
-                list="file-set-list"
-                value={leftFileSet}
-                onChange={(e) => setLeftFileSet(e.target.value)}
-              />
+          {currentStep.left_from_output.trim().length > 0 ? (
+            <div className="grid-2" style={{ marginBottom: 10 }}>
+              <div>
+                <label className="field-label">
+                  Left From Output (chained from previous step)
+                </label>
+                <input
+                  className="input mono"
+                  value={currentStep.left_from_output}
+                  onChange={(e) =>
+                    updateCurrentStep({ left_from_output: e.target.value })
+                  }
+                />
+              </div>
+              <div>
+                <label className="field-label">Left Alias</label>
+                <input
+                  className="input mono"
+                  value={currentStep.left_alias}
+                  onChange={(e) =>
+                    updateCurrentStep({ left_alias: e.target.value })
+                  }
+                />
+              </div>
             </div>
-            <div>
-              <label className="field-label">Left Slot</label>
-              <input
-                className="input mono"
-                value={leftSlot}
-                onChange={(e) => setLeftSlot(e.target.value)}
-              />
+          ) : (
+            <div className="grid-3" style={{ marginBottom: 10 }}>
+              <div>
+                <label className="field-label">Left File Set</label>
+                <input
+                  className="input"
+                  list="file-set-list"
+                  value={currentStep.left_file_set}
+                  onChange={(e) =>
+                    updateCurrentStep({ left_file_set: e.target.value })
+                  }
+                />
+              </div>
+              <div>
+                <label className="field-label">Left Slot</label>
+                <input
+                  className="input mono"
+                  value={currentStep.left_slot}
+                  onChange={(e) =>
+                    updateCurrentStep({ left_slot: e.target.value })
+                  }
+                />
+              </div>
+              <div>
+                <label className="field-label">Left Alias</label>
+                <input
+                  className="input mono"
+                  value={currentStep.left_alias}
+                  onChange={(e) =>
+                    updateCurrentStep({ left_alias: e.target.value })
+                  }
+                />
+              </div>
             </div>
-            <div>
-              <label className="field-label">Left Alias</label>
-              <input
-                className="input mono"
-                value={leftAlias}
-                onChange={(e) => setLeftAlias(e.target.value)}
-              />
-            </div>
-          </div>
+          )}
 
           <div className="grid-3" style={{ marginBottom: 12 }}>
             <div>
@@ -378,24 +559,30 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               <input
                 className="input"
                 list="file-set-list"
-                value={rightFileSet}
-                onChange={(e) => setRightFileSet(e.target.value)}
+                value={currentStep.right_file_set}
+                onChange={(e) =>
+                  updateCurrentStep({ right_file_set: e.target.value })
+                }
               />
             </div>
             <div>
               <label className="field-label">Right Slot</label>
               <input
                 className="input mono"
-                value={rightSlot}
-                onChange={(e) => setRightSlot(e.target.value)}
+                value={currentStep.right_slot}
+                onChange={(e) =>
+                  updateCurrentStep({ right_slot: e.target.value })
+                }
               />
             </div>
             <div>
               <label className="field-label">Right Alias</label>
               <input
                 className="input mono"
-                value={rightAlias}
-                onChange={(e) => setRightAlias(e.target.value)}
+                value={currentStep.right_alias}
+                onChange={(e) =>
+                  updateCurrentStep({ right_alias: e.target.value })
+                }
               />
             </div>
           </div>
@@ -418,7 +605,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
                 <Plus size={13} /> Add Key
               </button>
             </div>
-            {keys.map((k, idx) => (
+            {currentStep.keys.map((k, idx) => (
               <div
                 key={idx}
                 className="row-flex"
@@ -468,19 +655,27 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
 
           <div className="grid-2">
             <div>
-              <label className="field-label">Select Left Columns (comma-separated)</label>
+              <label className="field-label">
+                Select Left Columns (comma-separated)
+              </label>
               <input
                 className="input mono"
-                value={leftSelectCols}
-                onChange={(e) => setLeftSelectCols(e.target.value)}
+                value={currentStep.left_select_cols}
+                onChange={(e) =>
+                  updateCurrentStep({ left_select_cols: e.target.value })
+                }
               />
             </div>
             <div>
-              <label className="field-label">Select Right Columns (comma-separated)</label>
+              <label className="field-label">
+                Select Right Columns (comma-separated)
+              </label>
               <input
                 className="input mono"
-                value={rightSelectCols}
-                onChange={(e) => setRightSelectCols(e.target.value)}
+                value={currentStep.right_select_cols}
+                onChange={(e) =>
+                  updateCurrentStep({ right_select_cols: e.target.value })
+                }
               />
             </div>
           </div>
@@ -488,7 +683,11 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
 
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Live JSON Preview</h3>
+            <h3 className="card-title">
+              {isMultiStep
+                ? `Live Chained JSON Preview (${steps.length} Steps)`
+                : "Live JSON Preview"}
+            </h3>
             <div className="row-flex">
               <button className="btn btn-sm" onClick={handleCopyJson}>
                 <Copy size={13} /> Copy JSON
@@ -505,16 +704,22 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
             <button
               className="btn"
               disabled={saving}
-              onClick={() => handleSaveRule("local_overrides.json")}
+              onClick={() => handleSave("local_overrides.json")}
             >
-              <Save size={14} /> Save to local_overrides.json
+              <Save size={14} />{" "}
+              {isMultiStep
+                ? "Save Chain to local_overrides.json"
+                : "Save to local_overrides.json"}
             </button>
             <button
               className="btn btn-primary"
               disabled={saving}
-              onClick={() => handleSaveRule("join_rules.json")}
+              onClick={() => handleSave("join_rules.json")}
             >
-              <Save size={14} /> Save to join_rules.json
+              <Save size={14} />{" "}
+              {isMultiStep
+                ? `Save Chain (${steps.length} Steps)`
+                : "Save to join_rules.json"}
             </button>
           </div>
         </div>

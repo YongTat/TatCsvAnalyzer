@@ -1,6 +1,6 @@
 use crate::config::{
-    load_workspace_config_from_dir, read_csv_headers, resolve_slot_file_path, JoinEndpoint,
-    JoinKeySpec, JoinRule,
+    load_workspace_config_from_dir, read_csv_headers, resolve_slot_file_path_with_folder,
+    JoinEndpoint, JoinKeySpec, JoinRule,
 };
 use polars::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -48,12 +48,22 @@ fn scan_csv_lazy(path: &Path) -> Result<LazyFrame, String> {
         .map_err(|e| format!("Failed to scan CSV {}: {}", path.display(), e))
 }
 
-/// Executes pre-analysis checks for the active file set and all applicable join rules.
-/// Enforces pre-read gating: refuses to read any CSV if `active_file_set` is empty or
-/// no files have been selected by the analyst.
+/// Executes pre-analysis checks using only explicit `slot_file_map` bindings.
 pub fn run_precheck_impl(
     config_dir: Option<&str>,
     active_file_set: &str,
+    slot_file_map: &HashMap<String, String>,
+) -> Result<Vec<PrecheckReport>, String> {
+    run_precheck_with_folder_impl(config_dir, active_file_set, None, slot_file_map)
+}
+
+/// Executes pre-analysis checks for the active file set and all applicable join rules.
+/// Enforces pre-read gating: refuses to read any CSV if `active_file_set` is empty or
+/// neither a working folder nor any explicit CSV files have been selected.
+pub fn run_precheck_with_folder_impl(
+    config_dir: Option<&str>,
+    active_file_set: &str,
+    folder_path: Option<&str>,
     slot_file_map: &HashMap<String, String>,
 ) -> Result<Vec<PrecheckReport>, String> {
     let active_fs = active_file_set.trim();
@@ -64,9 +74,15 @@ pub fn run_precheck_impl(
         );
     }
 
-    if slot_file_map.values().all(|v| v.trim().is_empty()) {
+    let has_folder = folder_path
+        .map(str::trim)
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let has_explicit_files = slot_file_map.values().any(|v| !v.trim().is_empty());
+
+    if !has_folder && !has_explicit_files {
         return Err(
-            "Pre-read gate blocked: assign at least one CSV file before running pre-analysis."
+            "Pre-read gate blocked: select a working folder or assign at least one CSV file before running pre-analysis."
                 .to_string(),
         );
     }
@@ -82,11 +98,13 @@ pub fn run_precheck_impl(
     let mut reports = Vec::new();
     let mut header_cache: HashMap<String, HashSet<String>> = HashMap::new();
 
-    // 1. Validate required_columns for every assigned slot in the active file set
+    // 1. Validate required_columns for every resolvable slot in the active file set
     //    using header-only inspection before scanning full tables.
     for (slot_name, slot_spec) in &fs_spec.slots {
-        if let Some(file_path) = resolve_slot_file_path(slot_file_map, active_fs, slot_name) {
-            let headers = read_csv_headers(Path::new(file_path))?;
+        if let Some(file_path) =
+            resolve_slot_file_path_with_folder(slot_file_map, folder_path, active_fs, slot_name)
+        {
+            let headers = read_csv_headers(Path::new(&file_path))?;
             let header_set: HashSet<String> = headers.into_iter().collect();
             let missing_required: Vec<String> = slot_spec
                 .required_columns
@@ -95,7 +113,7 @@ pub fn run_precheck_impl(
                 .cloned()
                 .collect();
 
-            header_cache.insert(file_path.to_string(), header_set);
+            header_cache.insert(file_path, header_set);
 
             let passed = missing_required.is_empty();
             reports.push(PrecheckReport {
@@ -119,6 +137,7 @@ pub fn run_precheck_impl(
         let report = check_single_rule(
             rule,
             &workspace.file_sets.file_sets,
+            folder_path,
             slot_file_map,
             &mut header_cache,
             &mut output_columns,
@@ -132,6 +151,7 @@ pub fn run_precheck_impl(
 fn resolve_endpoint_headers(
     endpoint: &JoinEndpoint,
     file_sets: &std::collections::BTreeMap<String, crate::config::FileSetSpec>,
+    folder_path: Option<&str>,
     slot_file_map: &HashMap<String, String>,
     header_cache: &mut HashMap<String, HashSet<String>>,
     output_columns: &HashMap<String, HashSet<String>>,
@@ -154,26 +174,28 @@ fn resolve_endpoint_headers(
     let fs_name = endpoint.file_set.as_deref().unwrap_or_default();
     let slot_name = endpoint.slot.as_deref().unwrap_or_default();
 
-    let Some(file_path) = resolve_slot_file_path(slot_file_map, fs_name, slot_name) else {
+    let Some(file_path) =
+        resolve_slot_file_path_with_folder(slot_file_map, folder_path, fs_name, slot_name)
+    else {
         return Ok((
             None,
             None,
             vec![format!(
-                "No file assigned for slot '{}.{}' (skipped full key scan)",
-                fs_name, slot_name
+                "No file found for slot '{}.{}' (not assigned and '{}.csv' not found in working folder)",
+                fs_name, slot_name, slot_name
             )],
         ));
     };
 
-    if !header_cache.contains_key(file_path) {
-        let headers = read_csv_headers(Path::new(file_path))?;
-        header_cache.insert(file_path.to_string(), headers.into_iter().collect());
+    if !header_cache.contains_key(&file_path) {
+        let headers = read_csv_headers(Path::new(&file_path))?;
+        header_cache.insert(file_path.clone(), headers.into_iter().collect());
     }
 
     let mut required_missing_notes = Vec::new();
     if let Some(fs_spec) = file_sets.get(fs_name) {
         if let Some(slot_spec) = fs_spec.slots.get(slot_name) {
-            let headers = header_cache.get(file_path).unwrap();
+            let headers = header_cache.get(&file_path).unwrap();
             for req in &slot_spec.required_columns {
                 if !headers.contains(req) {
                     required_missing_notes.push(req.clone());
@@ -182,16 +204,14 @@ fn resolve_endpoint_headers(
         }
     }
 
-    Ok((
-        Some(file_path.to_string()),
-        header_cache.get(file_path).cloned(),
-        required_missing_notes,
-    ))
+    let cached_headers = header_cache.get(&file_path).cloned();
+    Ok((Some(file_path), cached_headers, required_missing_notes))
 }
 
 fn check_single_rule(
     rule: &JoinRule,
     file_sets: &std::collections::BTreeMap<String, crate::config::FileSetSpec>,
+    folder_path: Option<&str>,
     slot_file_map: &HashMap<String, String>,
     header_cache: &mut HashMap<String, HashSet<String>>,
     output_columns: &mut HashMap<String, HashSet<String>>,
@@ -203,6 +223,7 @@ fn check_single_rule(
     let (left_path, left_headers, left_extra) = resolve_endpoint_headers(
         &rule.left,
         file_sets,
+        folder_path,
         slot_file_map,
         header_cache,
         output_columns,
@@ -210,6 +231,7 @@ fn check_single_rule(
     let (right_path, right_headers, right_extra) = resolve_endpoint_headers(
         &rule.right,
         file_sets,
+        folder_path,
         slot_file_map,
         header_cache,
         output_columns,

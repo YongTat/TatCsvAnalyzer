@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import {
   FolderCsvEntry,
+  PrecheckReport,
   PrecheckSnapshot,
   SessionContext,
   WorkspaceConfigPayload,
@@ -34,6 +35,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function reportSeverityRank(report: PrecheckReport): number {
+  if (
+    report.missing_left_columns.length > 0 ||
+    report.missing_right_columns.length > 0
+  ) {
+    return 0; // Hard failure: missing columns first
+  }
+  if (!report.passed) {
+    return 1; // Warnings / unmatched keys / duplicate keys next
+  }
+  return 2; // Passed last
+}
+
 export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   workspace,
   session,
@@ -46,7 +60,24 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   onCheckChanges,
   onOpenPrompt,
 }) => {
+  const [failedOnly, setFailedOnly] = useState(false);
+
   const reports = snapshot?.reports ?? [];
+  const sortedReports = useMemo(() => {
+    const withIndex = reports.map((r, idx) => ({ r, idx }));
+    withIndex.sort((a, b) => {
+      const diff = reportSeverityRank(a.r) - reportSeverityRank(b.r);
+      return diff !== 0 ? diff : a.idx - b.idx;
+    });
+    const ordered = withIndex.map((x) => x.r);
+    return failedOnly ? ordered.filter((r) => !r.passed) : ordered;
+  }, [reports, failedOnly]);
+
+  const failedCount = useMemo(
+    () => reports.filter((r) => !r.passed).length,
+    [reports]
+  );
+
   const assignedEntries = Object.entries(session.slot_files).filter(
     ([, path]) => path && path.trim().length > 0
   );
@@ -118,8 +149,8 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
           </div>
           {assignedEntries.length === 0 ? (
             <div className="muted" style={{ fontSize: 13 }}>
-              No CSV files assigned yet. Click &quot;Change File Set / Folder&quot;
-              to bind files to slots.
+              No explicit slot overrides — CSVs in your working folder are
+              matched automatically by filename.
             </div>
           ) : (
             <div className="chip-list">
@@ -219,6 +250,19 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             )}
           </div>
           <div className="row-flex">
+            {reports.length > 0 && (
+              <label
+                className="row-flex"
+                style={{ fontSize: 12, gap: 5, cursor: "pointer" }}
+              >
+                <input
+                  type="checkbox"
+                  checked={failedOnly}
+                  onChange={(e) => setFailedOnly(e.target.checked)}
+                />
+                Failed only ({failedCount})
+              </label>
+            )}
             {snapshot && (
               <button
                 className="btn btn-sm"
@@ -230,8 +274,7 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             )}
             {reports.length > 0 && (
               <span className="muted" style={{ fontSize: 12 }}>
-                {reports.filter((r) => r.passed).length} / {reports.length}{" "}
-                passed
+                {reports.length - failedCount} passed · {failedCount} failed
               </span>
             )}
           </div>
@@ -243,8 +286,13 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             verify required columns, and scan for unmatched left keys and
             duplicate right keys via Polars.
           </div>
+        ) : sortedReports.length === 0 ? (
+          <div className="muted" style={{ padding: "12px 0" }}>
+            All {reports.length} checks passed! Uncheck &quot;Failed only&quot;
+            to view passing checks.
+          </div>
         ) : (
-          reports.map((report) => (
+          sortedReports.map((report) => (
             <div key={report.rule_name} className="report-card">
               <div
                 className="row-flex"
