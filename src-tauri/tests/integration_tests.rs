@@ -393,4 +393,41 @@ fn test_list_folder_csvs_and_sql_csv_suffix_auto_slot() {
     let primary = reloaded.file_sets.file_sets.get("Primary").unwrap();
     assert!(primary.slots.contains_key("equipment_info"));
     assert!(primary.slots.contains_key("equipment_availability"));
+
+    // Update rule in place via upsert_join_rule_impl (change join_type to anti)
+    let updated_rule = json!({
+        "name": "check_equipment_avail",
+        "description": "Find equipment missing availability",
+        "left": { "file_set": "Primary", "slot": "equipment_info", "alias": "t1" },
+        "right": { "file_set": "Primary", "slot": "equipment_availability", "alias": "t2" },
+        "keys": [{ "left": "equipment", "right": "equipment", "trim": true, "case_insensitive": false }],
+        "join_type": "anti"
+    });
+    tat_csv_analyser_lib::sql_converter::upsert_join_rule_impl(
+        tmp.path().to_str(),
+        Some("check_equipment_avail"),
+        updated_rule,
+        "join_rules.json",
+    )
+    .unwrap();
+    let reloaded2 = load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    let edited = reloaded2
+        .join_rules
+        .iter()
+        .find(|r| r.name == "check_equipment_avail")
+        .unwrap();
+    assert_eq!(edited.join_type, "anti");
+
+    // Delete rule via delete_join_rule_impl
+    let removed = tat_csv_analyser_lib::sql_converter::delete_join_rule_impl(
+        tmp.path().to_str(),
+        "check_equipment_avail",
+    )
+    .unwrap();
+    assert!(removed);
+    let reloaded3 = load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    assert!(reloaded3
+        .join_rules
+        .iter()
+        .all(|r| r.name != "check_equipment_avail"));
 }

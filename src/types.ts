@@ -129,4 +129,4 @@ export interface FolderCsvEntry {
   size_bytes: number;
 }
 
-export type ActiveTab = "precheck" | "runner" | "generator";
+export type ActiveTab = "precheck" | "runner" | "editor" | "generator";

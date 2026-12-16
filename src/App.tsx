@@ -1,9 +1,17 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Code2, Database, Layers, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  Code2,
+  Database,
+  FilePenLine,
+  Layers,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
 import { JoinRunner } from "./pages/JoinRunner";
+import { RuleEditor } from "./pages/RuleEditor";
 import { RuleGenerator } from "./pages/RuleGenerator";
 import {
   ActiveTab,
@@ -95,6 +103,13 @@ export const App: React.FC = () => {
             Join Runner
           </button>
           <button
+            className={`nav-tab ${activeTab === "editor" ? "active" : ""}`}
+            onClick={() => setActiveTab("editor")}
+          >
+            <FilePenLine size={15} />
+            Rule Editor
+          </button>
+          <button
             className={`nav-tab ${activeTab === "generator" ? "active" : ""}`}
             onClick={() => setActiveTab("generator")}
           >
@@ -156,6 +171,14 @@ export const App: React.FC = () => {
           />
         )}
 
+        {activeTab === "editor" && (
+          <RuleEditor
+            workspace={workspace}
+            folderCsvs={folderCsvs}
+            onConfigReload={loadConfig}
+          />
+        )}
+
         {activeTab === "generator" && (
           <RuleGenerator
             workspace={workspace}
@@ -167,7 +190,11 @@ export const App: React.FC = () => {
 
       <FileSetPromptModal
         isOpen={promptOpen}
-        canDismiss={isSessionConfigured || activeTab === "generator"}
+        canDismiss={
+          isSessionConfigured ||
+          activeTab === "generator" ||
+          activeTab === "editor"
+        }
         fileSetsConfig={workspace?.file_sets ?? null}
         initialSession={session}
         onConfirm={(nextSession) => {

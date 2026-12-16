@@ -446,10 +446,81 @@ pub fn generate_rule_from_sql_impl(sql: &str, dialect: &str) -> Result<DraftJoin
     })
 }
 
+fn ensure_rule_slots_registered(dir: &std::path::Path, rule: &JoinRule) -> Result<(), String> {
+    let file_sets_path = dir.join("file_sets.json");
+    if !file_sets_path.exists() {
+        return Ok(());
+    }
+    let raw_fs = fs::read_to_string(&file_sets_path)
+        .map_err(|e| format!("Failed reading {}: {}", file_sets_path.display(), e))?;
+    let mut fs_cfg: crate::config::FileSetsConfig = serde_json::from_str(&raw_fs)
+        .map_err(|e| format!("Invalid JSON in {}: {}", file_sets_path.display(), e))?;
+    let mut fs_changed = false;
+
+    for (endpoint, key_cols) in [
+        (
+            &rule.left,
+            rule.keys.iter().map(|k| k.left.clone()).collect::<Vec<_>>(),
+        ),
+        (
+            &rule.right,
+            rule.keys.iter().map(|k| k.right.clone()).collect::<Vec<_>>(),
+        ),
+    ] {
+        if endpoint.is_from_output() {
+            continue;
+        }
+        if let (Some(fs_name), Some(slot_name)) = (&endpoint.file_set, &endpoint.slot) {
+            let fs_trimmed = fs_name.trim();
+            let slot_trimmed = slot_name.trim();
+            if !fs_trimmed.is_empty() && !slot_trimmed.is_empty() {
+                let fs_entry = fs_cfg
+                    .file_sets
+                    .entry(fs_trimmed.to_string())
+                    .or_insert_with(|| {
+                        fs_changed = true;
+                        crate::config::FileSetSpec {
+                            description: format!("Auto-created file set '{}'", fs_trimmed),
+                            slots: std::collections::BTreeMap::new(),
+                        }
+                    });
+                if !fs_entry.slots.contains_key(slot_trimmed) {
+                    fs_entry.slots.insert(
+                        slot_trimmed.to_string(),
+                        crate::config::SlotSpec {
+                            required_columns: key_cols,
+                        },
+                    );
+                    fs_changed = true;
+                }
+            }
+        }
+    }
+
+    if fs_changed {
+        let serialized_fs = serde_json::to_string_pretty(&fs_cfg)
+            .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
+        fs::write(&file_sets_path, format!("{serialized_fs}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", file_sets_path.display(), e))?;
+    }
+    Ok(())
+}
+
 /// Appends a reviewed `JoinRule` JSON object to `join_rules.json` or `local_overrides.json`
 /// after checking for duplicate rule names.
 pub fn save_generated_rule_impl(
     config_dir: Option<&str>,
+    rule_json: serde_json::Value,
+    target_file: &str,
+) -> Result<(), String> {
+    upsert_join_rule_impl(config_dir, None, rule_json, target_file)
+}
+
+/// Inserts a new `JoinRule` or updates an existing one in place (preserving step order)
+/// in `join_rules.json` or `local_overrides.json`.
+pub fn upsert_join_rule_impl(
+    config_dir: Option<&str>,
+    original_name: Option<&str>,
     rule_json: serde_json::Value,
     target_file: &str,
 ) -> Result<(), String> {
@@ -470,62 +541,10 @@ pub fn save_generated_rule_impl(
     }
 
     let dir = resolve_config_dir(config_dir)?;
-
-    // Ensure any referenced file_set / slot exists in file_sets.json so config reload succeeds immediately.
-    let file_sets_path = dir.join("file_sets.json");
-    if file_sets_path.exists() {
-        let raw_fs = fs::read_to_string(&file_sets_path)
-            .map_err(|e| format!("Failed reading {}: {}", file_sets_path.display(), e))?;
-        let mut fs_cfg: crate::config::FileSetsConfig = serde_json::from_str(&raw_fs)
-            .map_err(|e| format!("Invalid JSON in {}: {}", file_sets_path.display(), e))?;
-        let mut fs_changed = false;
-
-        for (endpoint, key_cols) in [
-            (
-                &new_rule.left,
-                new_rule.keys.iter().map(|k| k.left.clone()).collect::<Vec<_>>(),
-            ),
-            (
-                &new_rule.right,
-                new_rule.keys.iter().map(|k| k.right.clone()).collect::<Vec<_>>(),
-            ),
-        ] {
-            if let (Some(fs_name), Some(slot_name)) = (&endpoint.file_set, &endpoint.slot) {
-                let fs_trimmed = fs_name.trim();
-                let slot_trimmed = slot_name.trim();
-                if !fs_trimmed.is_empty() && !slot_trimmed.is_empty() {
-                    let fs_entry = fs_cfg
-                        .file_sets
-                        .entry(fs_trimmed.to_string())
-                        .or_insert_with(|| {
-                            fs_changed = true;
-                            crate::config::FileSetSpec {
-                                description: format!("Auto-created file set '{}'", fs_trimmed),
-                                slots: std::collections::BTreeMap::new(),
-                            }
-                        });
-                    if !fs_entry.slots.contains_key(slot_trimmed) {
-                        fs_entry.slots.insert(
-                            slot_trimmed.to_string(),
-                            crate::config::SlotSpec {
-                                required_columns: key_cols,
-                            },
-                        );
-                        fs_changed = true;
-                    }
-                }
-            }
-        }
-
-        if fs_changed {
-            let serialized_fs = serde_json::to_string_pretty(&fs_cfg)
-                .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
-            fs::write(&file_sets_path, format!("{serialized_fs}\n"))
-                .map_err(|e| format!("Failed writing {}: {}", file_sets_path.display(), e))?;
-        }
-    }
+    ensure_rule_slots_registered(&dir, &new_rule)?;
 
     let target_path = dir.join(normalized_target);
+    let orig = original_name.map(str::trim).filter(|s| !s.is_empty());
 
     if normalized_target == "join_rules.json" {
         let mut file_data: JoinRulesFile = if target_path.exists() {
@@ -540,14 +559,36 @@ pub fn save_generated_rule_impl(
             }
         };
 
-        if file_data.join_rules.iter().any(|r| r.name == new_rule.name) {
-            return Err(format!(
-                "A rule named '{}' already exists in join_rules.json",
-                new_rule.name
-            ));
+        if let Some(old_name) = orig {
+            if let Some(pos) = file_data.join_rules.iter().position(|r| r.name == old_name) {
+                if old_name != new_rule.name
+                    && file_data.join_rules.iter().any(|r| r.name == new_rule.name)
+                {
+                    return Err(format!(
+                        "A rule named '{}' already exists in join_rules.json",
+                        new_rule.name
+                    ));
+                }
+                file_data.join_rules[pos] = new_rule;
+            } else {
+                if file_data.join_rules.iter().any(|r| r.name == new_rule.name) {
+                    return Err(format!(
+                        "A rule named '{}' already exists in join_rules.json",
+                        new_rule.name
+                    ));
+                }
+                file_data.join_rules.push(new_rule);
+            }
+        } else {
+            if file_data.join_rules.iter().any(|r| r.name == new_rule.name) {
+                return Err(format!(
+                    "A rule named '{}' already exists in join_rules.json",
+                    new_rule.name
+                ));
+            }
+            file_data.join_rules.push(new_rule);
         }
 
-        file_data.join_rules.push(new_rule);
         let serialized = serde_json::to_string_pretty(&file_data)
             .map_err(|e| format!("Failed serializing join_rules.json: {}", e))?;
         fs::write(&target_path, format!("{serialized}\n"))
@@ -572,14 +613,36 @@ pub fn save_generated_rule_impl(
             }
         };
 
-        if overrides.join_rules.iter().any(|r| r.name == new_rule.name) {
-            return Err(format!(
-                "A rule named '{}' already exists in local_overrides.json",
-                new_rule.name
-            ));
+        if let Some(old_name) = orig {
+            if let Some(pos) = overrides.join_rules.iter().position(|r| r.name == old_name) {
+                if old_name != new_rule.name
+                    && overrides.join_rules.iter().any(|r| r.name == new_rule.name)
+                {
+                    return Err(format!(
+                        "A rule named '{}' already exists in local_overrides.json",
+                        new_rule.name
+                    ));
+                }
+                overrides.join_rules[pos] = new_rule;
+            } else {
+                if overrides.join_rules.iter().any(|r| r.name == new_rule.name) {
+                    return Err(format!(
+                        "A rule named '{}' already exists in local_overrides.json",
+                        new_rule.name
+                    ));
+                }
+                overrides.join_rules.push(new_rule);
+            }
+        } else {
+            if overrides.join_rules.iter().any(|r| r.name == new_rule.name) {
+                return Err(format!(
+                    "A rule named '{}' already exists in local_overrides.json",
+                    new_rule.name
+                ));
+            }
+            overrides.join_rules.push(new_rule);
         }
 
-        overrides.join_rules.push(new_rule);
         let serialized = serde_json::to_string_pretty(&overrides)
             .map_err(|e| format!("Failed serializing local_overrides.json: {}", e))?;
         fs::write(&target_path, format!("{serialized}\n"))
@@ -587,4 +650,53 @@ pub fn save_generated_rule_impl(
     }
 
     Ok(())
+}
+
+/// Deletes a join rule by name from `join_rules.json` and/or `local_overrides.json`.
+pub fn delete_join_rule_impl(config_dir: Option<&str>, rule_name: &str) -> Result<bool, String> {
+    let target = rule_name.trim();
+    if target.is_empty() {
+        return Err("Rule name cannot be empty.".to_string());
+    }
+
+    let dir = resolve_config_dir(config_dir)?;
+    let mut removed = false;
+
+    let jr_path = dir.join("join_rules.json");
+    if jr_path.exists() {
+        let raw = fs::read_to_string(&jr_path)
+            .map_err(|e| format!("Failed reading {}: {}", jr_path.display(), e))?;
+        let mut file_data: JoinRulesFile = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON in {}: {}", jr_path.display(), e))?;
+        let before = file_data.join_rules.len();
+        file_data.join_rules.retain(|r| r.name != target);
+        if file_data.join_rules.len() != before {
+            removed = true;
+            let serialized = serde_json::to_string_pretty(&file_data)
+                .map_err(|e| format!("Failed serializing join_rules.json: {}", e))?;
+            fs::write(&jr_path, format!("{serialized}\n"))
+                .map_err(|e| format!("Failed writing {}: {}", jr_path.display(), e))?;
+        }
+    }
+
+    let ov_path = dir.join("local_overrides.json");
+    if ov_path.exists() {
+        let raw = fs::read_to_string(&ov_path)
+            .map_err(|e| format!("Failed reading {}: {}", ov_path.display(), e))?;
+        if !raw.trim().is_empty() {
+            let mut overrides: LocalOverridesFile = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid JSON in {}: {}", ov_path.display(), e))?;
+            let before = overrides.join_rules.len();
+            overrides.join_rules.retain(|r| r.name != target);
+            if overrides.join_rules.len() != before {
+                removed = true;
+                let serialized = serde_json::to_string_pretty(&overrides)
+                    .map_err(|e| format!("Failed serializing local_overrides.json: {}", e))?;
+                fs::write(&ov_path, format!("{serialized}\n"))
+                    .map_err(|e| format!("Failed writing {}: {}", ov_path.display(), e))?;
+            }
+        }
+    }
+
+    Ok(removed)
 }

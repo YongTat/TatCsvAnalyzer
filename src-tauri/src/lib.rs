@@ -11,7 +11,10 @@ use engine::{
     get_result_page_impl, PipelineRunSummary, PreviewPage,
 };
 use precheck::{run_precheck_impl, PrecheckReport};
-use sql_converter::{generate_rule_from_sql_impl, save_generated_rule_impl, DraftJoinRule};
+use sql_converter::{
+    delete_join_rule_impl, generate_rule_from_sql_impl, save_generated_rule_impl,
+    upsert_join_rule_impl, DraftJoinRule,
+};
 use std::collections::HashMap;
 
 #[tauri::command]
@@ -117,6 +120,34 @@ async fn save_generated_rule(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn upsert_join_rule(
+    config_dir: Option<String>,
+    original_name: Option<String>,
+    rule_json: serde_json::Value,
+    target_file: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        upsert_join_rule_impl(
+            config_dir.as_deref(),
+            original_name.as_deref(),
+            rule_json,
+            &target_file,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn delete_join_rule(config_dir: Option<String>, rule_name: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_join_rule_impl(config_dir.as_deref(), &rule_name)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -131,7 +162,9 @@ pub fn run() {
             get_result_page,
             export_result,
             generate_rule_from_sql,
-            save_generated_rule
+            save_generated_rule,
+            upsert_join_rule,
+            delete_join_rule
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatCsvAnalyser");
