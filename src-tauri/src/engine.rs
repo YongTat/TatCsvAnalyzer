@@ -827,3 +827,234 @@ pub fn get_result_chart_data_impl(
         total_groups,
     })
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PivotDataPayload {
+    pub row_column: String,
+    pub series_column: Option<String>,
+    pub value_column: Option<String>,
+    pub aggregation: String,
+    pub row_labels: Vec<String>,
+    pub series_labels: Vec<String>,
+    /// matrix[row_idx][series_idx]
+    pub matrix: Vec<Vec<f64>>,
+    pub row_totals: Vec<f64>,
+    pub col_totals: Vec<f64>,
+    pub grand_total: f64,
+    pub total_rows_matched: usize,
+    pub total_series_matched: usize,
+}
+
+/// Computes a 1D or 2D Pivot Table / Pivot Chart matrix directly in Polars over the
+/// full materialized `.parquet` result, with optional case-insensitive substring filtering.
+#[allow(clippy::too_many_arguments)]
+pub fn get_result_pivot_data_impl(
+    result_id: &str,
+    row_column: &str,
+    series_column: Option<&str>,
+    value_column: Option<&str>,
+    aggregation: &str,
+    filter_column: Option<&str>,
+    filter_value: Option<&str>,
+    sort_by: &str,
+    max_rows: usize,
+    max_series: usize,
+) -> Result<PivotDataPayload, String> {
+    let path = lookup_result_path(result_id)?;
+    let row_col = row_column.trim();
+    if row_col.is_empty() {
+        return Err("Row (X-Axis) column must be selected.".to_string());
+    }
+    let series_col = series_column
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != row_col);
+    let val_col = value_column.map(str::trim).filter(|s| !s.is_empty());
+    let agg_kind = aggregation.trim().to_ascii_lowercase();
+    let row_limit = max_rows.clamp(2, 100);
+    let series_limit = max_series.clamp(1, 20);
+
+    let agg_expr = match agg_kind.as_str() {
+        "count" => len().cast(DataType::Float64).alias("__val"),
+        "sum" => {
+            let y = val_col.ok_or_else(|| "Select a Values column for Sum.".to_string())?;
+            col(y).cast(DataType::Float64).sum().alias("__val")
+        }
+        "mean" => {
+            let y = val_col.ok_or_else(|| "Select a Values column for Mean.".to_string())?;
+            col(y).cast(DataType::Float64).mean().alias("__val")
+        }
+        "min" => {
+            let y = val_col.ok_or_else(|| "Select a Values column for Min.".to_string())?;
+            col(y).cast(DataType::Float64).min().alias("__val")
+        }
+        "max" => {
+            let y = val_col.ok_or_else(|| "Select a Values column for Max.".to_string())?;
+            col(y).cast(DataType::Float64).max().alias("__val")
+        }
+        other => {
+            return Err(format!(
+                "Unsupported aggregation '{}'. Expected count, sum, mean, min, or max.",
+                other
+            ))
+        }
+    };
+
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?;
+
+    // Optional case-insensitive substring filter
+    if let (Some(f_col), Some(f_val)) = (
+        filter_column.map(str::trim).filter(|s| !s.is_empty()),
+        filter_value.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let needle = f_val.to_ascii_lowercase();
+        lf = lf.filter(
+            col(f_col)
+                .cast(DataType::String)
+                .fill_null(lit(""))
+                .str()
+                .to_lowercase()
+                .str()
+                .contains_literal(lit(needle)),
+        );
+    }
+
+    let metric_label = if agg_kind == "count" {
+        "Count".to_string()
+    } else {
+        format!(
+            "{}({})",
+            agg_kind.to_ascii_uppercase(),
+            val_col.unwrap_or("value")
+        )
+    };
+
+    let grouped_df = if let Some(s_col) = series_col {
+        lf.with_columns([
+            col(row_col)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias("__row"),
+            col(s_col)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias("__series"),
+        ])
+        .group_by([col("__row"), col("__series")])
+        .agg([agg_expr])
+        .collect()
+        .map_err(|e| format!("Failed computing pivot aggregation: {}", e))?
+    } else {
+        lf.with_columns([
+            col(row_col)
+                .cast(DataType::String)
+                .fill_null(lit("<NULL>"))
+                .alias("__row"),
+            lit(metric_label.as_str()).alias("__series"),
+        ])
+        .group_by([col("__row"), col("__series")])
+        .agg([agg_expr])
+        .collect()
+        .map_err(|e| format!("Failed computing pivot aggregation: {}", e))?
+    };
+
+    let row_s = grouped_df.column("__row").map_err(|e| e.to_string())?;
+    let ser_s = grouped_df.column("__series").map_err(|e| e.to_string())?;
+    let val_s = grouped_df.column("__val").map_err(|e| e.to_string())?;
+
+    let mut cells: HashMap<(String, String), f64> = HashMap::new();
+    let mut row_sums: HashMap<String, f64> = HashMap::new();
+    let mut ser_sums: HashMap<String, f64> = HashMap::new();
+
+    for i in 0..grouped_df.height() {
+        let r_lbl = match row_s.get(i).map_err(|e| e.to_string())? {
+            AnyValue::String(s) => s.to_string(),
+            AnyValue::StringOwned(s) => s.to_string(),
+            AnyValue::Null => "<NULL>".to_string(),
+            other => other.to_string(),
+        };
+        let s_lbl = match ser_s.get(i).map_err(|e| e.to_string())? {
+            AnyValue::String(s) => s.to_string(),
+            AnyValue::StringOwned(s) => s.to_string(),
+            AnyValue::Null => "<NULL>".to_string(),
+            other => other.to_string(),
+        };
+        let v = val_s
+            .get(i)
+            .ok()
+            .and_then(|av| any_value_to_f64(&av))
+            .unwrap_or(0.0);
+
+        *row_sums.entry(r_lbl.clone()).or_insert(0.0) += v;
+        *ser_sums.entry(s_lbl.clone()).or_insert(0.0) += v;
+        cells.insert((r_lbl, s_lbl), v);
+    }
+
+    let total_rows_matched = row_sums.len();
+    let total_series_matched = ser_sums.len();
+
+    // Rank series by total value descending, take top `series_limit`
+    let mut ser_list: Vec<(String, f64)> = ser_sums.into_iter().collect();
+    ser_list.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let series_labels: Vec<String> = ser_list
+        .into_iter()
+        .take(series_limit)
+        .map(|(k, _)| k)
+        .collect();
+
+    // Sort rows either by total descending or alphabetically
+    let mut row_list: Vec<(String, f64)> = row_sums.into_iter().collect();
+    if sort_by.eq_ignore_ascii_case("label_asc") {
+        row_list.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        row_list.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let row_labels: Vec<String> = row_list
+        .into_iter()
+        .take(row_limit)
+        .map(|(k, _)| k)
+        .collect();
+
+    let mut matrix = vec![vec![0.0_f64; series_labels.len()]; row_labels.len()];
+    let mut row_totals = vec![0.0_f64; row_labels.len()];
+    let mut col_totals = vec![0.0_f64; series_labels.len()];
+    let mut grand_total = 0.0_f64;
+
+    for (r_idx, r_lbl) in row_labels.iter().enumerate() {
+        for (s_idx, s_lbl) in series_labels.iter().enumerate() {
+            let v = *cells.get(&(r_lbl.clone(), s_lbl.clone())).unwrap_or(&0.0);
+            matrix[r_idx][s_idx] = v;
+            row_totals[r_idx] += v;
+            col_totals[s_idx] += v;
+            grand_total += v;
+        }
+    }
+
+    Ok(PivotDataPayload {
+        row_column: row_col.to_string(),
+        series_column: series_col.map(ToString::to_string),
+        value_column: if agg_kind == "count" {
+            None
+        } else {
+            val_col.map(ToString::to_string)
+        },
+        aggregation: agg_kind,
+        row_labels,
+        series_labels,
+        matrix,
+        row_totals,
+        col_totals,
+        grand_total,
+        total_rows_matched,
+        total_series_matched,
+    })
+}

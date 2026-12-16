@@ -9,7 +9,7 @@ import {
   Play,
   Table2,
 } from "lucide-react";
-import { ResultQuickChart } from "../components/ResultQuickChart";
+import { ResultPivotView } from "../components/ResultPivotView";
 import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
 import {
   PipelineRunSummary,
@@ -242,7 +242,7 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
                   className={`btn btn-sm ${viewMode === "chart" ? "btn-primary" : ""}`}
                   onClick={() => setViewMode("chart")}
                 >
-                  <BarChart3 size={13} /> Quick Chart
+                  <BarChart3 size={13} /> Pivot Chart &amp; Table
                 </button>
               </div>
             </div>
@@ -303,7 +303,7 @@ export const JoinRunner: React.FC<JoinRunnerProps> = ({
               }}
             />
           ) : (
-            <ResultQuickChart
+            <ResultPivotView
               resultId={activeResultId}
               columns={
                 summary.steps.find((s) => s.result_id === activeResultId)

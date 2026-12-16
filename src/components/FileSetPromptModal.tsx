@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileSpreadsheet,
   FolderOpen,
   Plus,
@@ -72,6 +75,11 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
   const [checkedStems, setCheckedStems] = useState<string[]>([]);
   const [manualSlots, setManualSlots] = useState<string>("");
   const [savingFs, setSavingFs] = useState<boolean>(false);
+  const [selectedAdditionalSets, setSelectedAdditionalSets] = useState<
+    string[]
+  >([]);
+  const [showUnmatchedSlots, setShowUnmatchedSlots] = useState<boolean>(true);
+  const [showMatchedSlots, setShowMatchedSlots] = useState<boolean>(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -83,7 +91,46 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
     let cancelled = false;
     invoke<FolderCsvEntry[]>("list_folder_csvs", { folderPath: trimmed })
       .then((list) => {
-        if (!cancelled) setFolderCsvs(list);
+        if (cancelled) return;
+        setFolderCsvs(list);
+
+        // Auto-select name-matched CSVs (case-insensitive stem match) for any unassigned slots
+        // or slots that belonged to a previous folder
+        if (fileSetsConfig && list.length > 0) {
+          const byStem = new Map<string, FolderCsvEntry>();
+          for (const entry of list) {
+            byStem.set(entry.stem.toLowerCase(), entry);
+          }
+
+          setSlotFiles((prev) => {
+            const next = { ...prev };
+            let matchedCount = 0;
+            for (const [fsName, fsSpec] of Object.entries(
+              fileSetsConfig.file_sets
+            )) {
+              for (const slotName of Object.keys(fsSpec.slots)) {
+                const key = `${fsName}.${slotName}`;
+                const existing = (next[key] ?? "").trim();
+                const inCurrentFolder = list.some(
+                  (f) => f.path.toLowerCase() === existing.toLowerCase()
+                );
+                if (!existing || !inCurrentFolder) {
+                  const match = byStem.get(slotName.toLowerCase());
+                  if (match) {
+                    next[key] = match.path;
+                    matchedCount++;
+                  }
+                }
+              }
+            }
+            if (matchedCount > 0) {
+              setInfoMsg(
+                `Auto-matched ${matchedCount} slot(s) to CSV files in the selected folder.`
+              );
+            }
+            return next;
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) setFolderCsvs([]);
@@ -91,7 +138,7 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [folderPath, isOpen]);
+  }, [folderPath, isOpen, fileSetsConfig]);
 
   const filteredFolderCsvs = useMemo(() => {
     const q = csvFilter.trim().toLowerCase();
@@ -580,38 +627,216 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
           </div>
         )}
 
-        {activeSetSpec && (
-          <div style={{ marginBottom: 16 }}>
-            <label className="field-label">
-              Slots in {activeSetName} (assign CSV files explicitly)
-            </label>
-            {Object.entries(activeSetSpec.slots).map(([slotName, slotSpec]) =>
-              renderSlotRow(
-                activeSetName,
-                slotName,
-                slotSpec.required_columns,
-                false
-              )
-            )}
-          </div>
-        )}
+        {activeSetSpec && (() => {
+          const allActiveSlots = Object.entries(activeSetSpec.slots);
+          const unmatchedSlots = allActiveSlots.filter(([slotName]) => {
+            const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
+            return p.length === 0;
+          });
+          const matchedSlots = allActiveSlots.filter(([slotName]) => {
+            const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
+            return p.length > 0;
+          });
+
+          return (
+            <div style={{ marginBottom: 16 }}>
+              {/* 1. Needs Manual Selection (Not Found) */}
+              {unmatchedSlots.length > 0 ? (
+                <div
+                  className="report-card"
+                  style={{
+                    marginBottom: 10,
+                    borderColor: "rgba(245, 158, 11, 0.45)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShowUnmatchedSlots((prev) => !prev)}
+                    style={{
+                      width: "100%",
+                      background: "transparent",
+                      border: "none",
+                      color: "var(--text)",
+                      padding: 0,
+                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span className="row-flex" style={{ gap: 8 }}>
+                      <span className="badge badge-warn">
+                        Needs Manual Selection ({unmatchedSlots.length})
+                      </span>
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        CSVs not auto-matched in folder
+                      </span>
+                    </span>
+                    {showUnmatchedSlots ? (
+                      <ChevronUp size={15} />
+                    ) : (
+                      <ChevronDown size={15} />
+                    )}
+                  </button>
+
+                  {showUnmatchedSlots && (
+                    <div style={{ marginTop: 10 }}>
+                      {unmatchedSlots.map(([slotName, slotSpec]) =>
+                        renderSlotRow(
+                          activeSetName,
+                          slotName,
+                          slotSpec.required_columns,
+                          false
+                        )
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                allActiveSlots.length > 0 && (
+                  <div
+                    className="alert alert-ok"
+                    style={{
+                      marginBottom: 10,
+                      padding: "8px 12px",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <CheckCircle2 size={15} />
+                    All {matchedSlots.length} slots in{" "}
+                    <strong>{activeSetName}</strong> are matched!
+                  </div>
+                )
+              )}
+
+              {/* 2. Matched / Assigned CSVs (collapsed by default so user can expand to verify paths) */}
+              {matchedSlots.length > 0 && (
+                <div
+                  className="report-card"
+                  style={{
+                    marginBottom: 0,
+                    borderColor: "rgba(34, 197, 94, 0.35)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShowMatchedSlots((prev) => !prev)}
+                    style={{
+                      width: "100%",
+                      background: "transparent",
+                      border: "none",
+                      color: "var(--text)",
+                      padding: 0,
+                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span className="row-flex" style={{ gap: 8 }}>
+                      <span className="badge badge-ok">
+                        Matched / Assigned CSVs ({matchedSlots.length})
+                      </span>
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        Click to verify or change file paths
+                      </span>
+                    </span>
+                    {showMatchedSlots ? (
+                      <ChevronUp size={15} />
+                    ) : (
+                      <ChevronDown size={15} />
+                    )}
+                  </button>
+
+                  {showMatchedSlots && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        maxHeight: 280,
+                        overflowY: "auto",
+                      }}
+                    >
+                      {matchedSlots.map(([slotName, slotSpec]) =>
+                        renderSlotRow(
+                          activeSetName,
+                          slotName,
+                          slotSpec.required_columns,
+                          false
+                        )
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {otherSetNames.length > 0 && fileSetsConfig && (
           <div style={{ marginBottom: 16 }}>
-            <label className="field-label">
-              Additional File Sets (optional — for cross-set chained joins)
-            </label>
-            {otherSetNames.map((fsName) =>
-              Object.entries(fileSetsConfig.file_sets[fsName].slots).map(
-                ([slotName, slotSpec]) =>
-                  renderSlotRow(
-                    fsName,
-                    slotName,
-                    slotSpec.required_columns,
-                    true
-                  )
-              )
-            )}
+            <div
+              className="row-flex"
+              style={{
+                justifyContent: "space-between",
+                marginBottom: selectedAdditionalSets.length > 0 ? 8 : 0,
+              }}
+            >
+              <label className="field-label" style={{ marginBottom: 0 }}>
+                Additional File Sets (optional — select to include)
+              </label>
+              <div className="row-flex" style={{ gap: 6 }}>
+                {otherSetNames.map((fsName) => {
+                  const isIncluded = selectedAdditionalSets.includes(fsName);
+                  return (
+                    <label
+                      key={fsName}
+                      className="chip"
+                      style={{
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        border: isIncluded
+                          ? "1px solid var(--accent)"
+                          : "1px solid var(--border)",
+                        background: isIncluded
+                          ? "rgba(56, 189, 248, 0.16)"
+                          : undefined,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isIncluded}
+                        onChange={() =>
+                          setSelectedAdditionalSets((prev) =>
+                            prev.includes(fsName)
+                              ? prev.filter((n) => n !== fsName)
+                              : [...prev, fsName]
+                          )
+                        }
+                      />
+                      {fsName}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {selectedAdditionalSets
+              .filter((fsName) => otherSetNames.includes(fsName))
+              .map((fsName) =>
+                Object.entries(fileSetsConfig.file_sets[fsName].slots).map(
+                  ([slotName, slotSpec]) =>
+                    renderSlotRow(
+                      fsName,
+                      slotName,
+                      slotSpec.required_columns,
+                      true
+                    )
+                )
+              )}
           </div>
         )}
 

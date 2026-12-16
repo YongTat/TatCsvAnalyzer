@@ -798,3 +798,76 @@ fn test_case_insensitive_headers_and_available_columns_error() {
     .unwrap_err();
     assert!(err.contains("Available columns: [WRONG_COL, BATCH_ID]"));
 }
+
+#[test]
+fn test_result_pivot_2d_and_filter() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let data_dir = tmp.path().join("pivot_csvs");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("orders.csv"),
+        "order_id,batch_id,item_id,amount\nO1,B1,I1,100\nO2,B2,I2,150\nO3,B3,I1,250\nO4,B4,I2,50\n",
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("order_meta.csv"),
+        "order_id,region\nO1,APAC\nO2,EMEA\nO3,APAC\nO4,APAC\n",
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("item_catalog.csv"),
+        "item_id,category,unit_limit\nI1,HW,50\nI2,SW,80\n",
+    )
+    .unwrap();
+
+    let summary = tat_csv_analyser_lib::engine::execute_join_pipeline_with_folder_impl(
+        tmp.path().to_str(),
+        "Primary",
+        data_dir.to_str(),
+        &HashMap::new(),
+        &["step2_add_item_catalog".to_string()],
+        false,
+    )
+    .unwrap();
+    let result_id = summary.final_result_id.unwrap();
+
+    // 2D Pivot: Rows = region, Series = category, Values = SUM(amount)
+    // APAC: HW=350, SW=50 (total=400); EMEA: SW=150 (total=150); Grand=550
+    let pivot = tat_csv_analyser_lib::engine::get_result_pivot_data_impl(
+        &result_id,
+        "region",
+        Some("category"),
+        Some("amount"),
+        "sum",
+        None,
+        None,
+        "total_desc",
+        10,
+        10,
+    )
+    .unwrap();
+    assert_eq!(pivot.row_labels, vec!["APAC", "EMEA"]);
+    assert_eq!(pivot.series_labels.len(), 2);
+    assert!((pivot.row_totals[0] - 400.0).abs() < 1e-6);
+    assert!((pivot.row_totals[1] - 150.0).abs() < 1e-6);
+    assert!((pivot.grand_total - 550.0).abs() < 1e-6);
+
+    // Quick Filter: region contains "emea" -> only EMEA row (150)
+    let filtered = tat_csv_analyser_lib::engine::get_result_pivot_data_impl(
+        &result_id,
+        "region",
+        Some("category"),
+        Some("amount"),
+        "sum",
+        Some("region"),
+        Some("emea"),
+        "total_desc",
+        10,
+        10,
+    )
+    .unwrap();
+    assert_eq!(filtered.row_labels, vec!["EMEA"]);
+    assert!((filtered.grand_total - 150.0).abs() < 1e-6);
+}

@@ -160,4 +160,19 @@ export interface ChartSeriesPayload {
   total_groups: number;
 }
 
+export interface PivotDataPayload {
+  row_column: string;
+  series_column?: string | null;
+  value_column?: string | null;
+  aggregation: string;
+  row_labels: string[];
+  series_labels: string[];
+  matrix: number[][];
+  row_totals: number[];
+  col_totals: number[];
+  grand_total: number;
+  total_rows_matched: number;
+  total_series_matched: number;
+}
+
 export type ActiveTab = "precheck" | "runner" | "editor" | "generator";
