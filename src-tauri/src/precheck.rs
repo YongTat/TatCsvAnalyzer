@@ -1,6 +1,6 @@
 use crate::config::{
     load_workspace_config_from_dir, read_csv_headers, resolve_slot_file_path_with_folder,
-    JoinEndpoint, JoinKeySpec, JoinRule,
+    JoinEndpoint, JoinKeySpec, JoinRule, PassCondition,
 };
 use polars::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,10 @@ pub struct PrecheckReport {
     pub duplicate_right_key_count: usize,
     pub warnings: Vec<String>,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_row_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_condition_summary: Option<String>,
 }
 
 /// Normalizes a join key expression (cast to String, optional trim, optional lowercase).
@@ -43,6 +47,7 @@ fn format_any_value(val: &AnyValue) -> String {
 fn scan_csv_lazy(path: &Path) -> Result<LazyFrame, String> {
     LazyCsvReader::new(path)
         .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
         .with_infer_schema_length(Some(1000))
         .finish()
         .map_err(|e| format!("Failed to scan CSV {}: {}", path.display(), e))
@@ -125,6 +130,8 @@ pub fn run_precheck_with_folder_impl(
                 duplicate_right_key_count: 0,
                 warnings: Vec::new(),
                 passed,
+                sql_row_count: None,
+                pass_condition_summary: None,
             });
         }
     }
@@ -208,6 +215,214 @@ fn resolve_endpoint_headers(
     Ok((Some(file_path), cached_headers, required_missing_notes))
 }
 
+fn check_sql_rule(
+    rule: &JoinRule,
+    folder_path: Option<&str>,
+    slot_file_map: &HashMap<String, String>,
+) -> Result<PrecheckReport, String> {
+    let raw_sql = rule
+        .sql_query
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+
+    let condition = rule.pass_condition.clone().unwrap_or(PassCondition {
+        mode: "zero_rows".to_string(),
+        threshold: 0,
+    });
+
+    let mut ctx = polars::sql::SQLContext::new();
+    let mut table_ci_map: HashMap<String, String> = HashMap::new();
+    let mut table_cols_ci: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut global_col_ci: HashMap<String, String> = HashMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let register_table = |tbl_name: &str,
+                          csv_path: &Path,
+                          ctx: &mut polars::sql::SQLContext,
+                          table_ci_map: &mut HashMap<String, String>,
+                          table_cols_ci: &mut HashMap<String, HashMap<String, String>>,
+                          global_col_ci: &mut HashMap<String, String>| {
+        let low = tbl_name.to_ascii_lowercase();
+        if table_ci_map.contains_key(&low) {
+            return;
+        }
+        if let Ok(mut lf) = scan_csv_lazy(csv_path) {
+            if let Ok(schema) = lf.collect_schema() {
+                let mut per_tbl = HashMap::new();
+                for name in schema.iter_names() {
+                    let s = name.to_string();
+                    let cl = s.to_ascii_lowercase();
+                    per_tbl.insert(cl.clone(), s.clone());
+                    global_col_ci.entry(cl).or_insert(s);
+                }
+                table_cols_ci.insert(tbl_name.to_string(), per_tbl);
+            }
+            ctx.register(tbl_name, lf);
+            table_ci_map.insert(low, tbl_name.to_string());
+        }
+    };
+
+    // 1. Register explicitly assigned slot files by slot name (and `data` if it matches rule.left.slot)
+    let left_slot_lower = rule
+        .left
+        .slot
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sql_lower = raw_sql.to_ascii_lowercase();
+
+    for (key, path_str) in slot_file_map {
+        let slot_name = key.split('.').nth(1).unwrap_or(key).trim();
+        let p = Path::new(path_str);
+        if !slot_name.is_empty() && p.is_file() {
+            let sl = slot_name.to_ascii_lowercase();
+            if sql_lower.contains(&sl) || (!left_slot_lower.is_empty() && sl == left_slot_lower) {
+                register_table(
+                    slot_name,
+                    p,
+                    &mut ctx,
+                    &mut table_ci_map,
+                    &mut table_cols_ci,
+                    &mut global_col_ci,
+                );
+                if !left_slot_lower.is_empty() && sl == left_slot_lower {
+                    register_table(
+                        "data",
+                        p,
+                        &mut ctx,
+                        &mut table_ci_map,
+                        &mut table_cols_ci,
+                        &mut global_col_ci,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Lazily register any working-folder CSVs mentioned in the SQL (or matching rule.left.slot)
+    if let Some(folder) = folder_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(entries) = crate::config::list_folder_csvs_impl(folder) {
+            for entry in entries {
+                let st_lower = entry.stem.to_ascii_lowercase();
+                if sql_lower.contains(&st_lower)
+                    || (!left_slot_lower.is_empty() && st_lower == left_slot_lower)
+                {
+                    let p = Path::new(&entry.path);
+                    register_table(
+                        &entry.stem,
+                        p,
+                        &mut ctx,
+                        &mut table_ci_map,
+                        &mut table_cols_ci,
+                        &mut global_col_ci,
+                    );
+                    if !left_slot_lower.is_empty() && st_lower == left_slot_lower {
+                        register_table(
+                            "data",
+                            p,
+                            &mut ctx,
+                            &mut table_ci_map,
+                            &mut table_cols_ci,
+                            &mut global_col_ci,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if table_ci_map.is_empty() {
+        warnings.push(
+            "No matching CSV files found in working folder or assigned slots for this SQL check."
+                .to_string(),
+        );
+        return Ok(PrecheckReport {
+            rule_name: rule.name.clone(),
+            missing_left_columns: Vec::new(),
+            missing_right_columns: Vec::new(),
+            unmatched_left_key_count: 0,
+            sample_unmatched_keys: Vec::new(),
+            duplicate_right_key_count: 0,
+            warnings,
+            passed: false,
+            sql_row_count: None,
+            pass_condition_summary: Some("SQL check could not locate target CSV".to_string()),
+        });
+    }
+
+    let quoted_sql = crate::engine::auto_quote_spaced_table_names(raw_sql, &table_ci_map);
+    let rewritten_sql = crate::engine::rewrite_sql_identifiers_case_insensitive(
+        &quoted_sql,
+        &table_ci_map,
+        &table_cols_ci,
+        &global_col_ci,
+    );
+
+    let df = match ctx
+        .execute(&rewritten_sql)
+        .and_then(|lf| lf.collect())
+    {
+        Ok(df) => df,
+        Err(e) => {
+            warnings.push(format!("SQL check execution error: {}", e));
+            return Ok(PrecheckReport {
+                rule_name: rule.name.clone(),
+                missing_left_columns: Vec::new(),
+                missing_right_columns: Vec::new(),
+                unmatched_left_key_count: 0,
+                sample_unmatched_keys: Vec::new(),
+                duplicate_right_key_count: 0,
+                warnings,
+                passed: false,
+                sql_row_count: None,
+                pass_condition_summary: Some("SQL execution failed".to_string()),
+            });
+        }
+    };
+
+    let row_count = df.height();
+    let passed = condition.evaluate(row_count);
+    let summary = condition.describe(row_count);
+
+    let mut samples = Vec::new();
+    if !passed && row_count > 0 {
+        let limit = rule.precheck.sample_limit.max(1).min(row_count);
+        let col_names: Vec<String> = df
+            .get_column_names()
+            .into_iter()
+            .take(5)
+            .map(|s| s.to_string())
+            .collect();
+        for row_idx in 0..limit {
+            let mut parts = Vec::with_capacity(col_names.len());
+            for cname in &col_names {
+                if let Ok(col_s) = df.column(cname) {
+                    if let Ok(val) = col_s.get(row_idx) {
+                        parts.push(format!("{}={}", cname, format_any_value(&val)));
+                    }
+                }
+            }
+            samples.push(parts.join(" | "));
+        }
+    }
+
+    Ok(PrecheckReport {
+        rule_name: rule.name.clone(),
+        missing_left_columns: Vec::new(),
+        missing_right_columns: Vec::new(),
+        unmatched_left_key_count: 0,
+        sample_unmatched_keys: samples,
+        duplicate_right_key_count: 0,
+        warnings,
+        passed,
+        sql_row_count: Some(row_count),
+        pass_condition_summary: Some(summary),
+    })
+}
+
 fn check_single_rule(
     rule: &JoinRule,
     file_sets: &std::collections::BTreeMap<String, crate::config::FileSetSpec>,
@@ -216,6 +431,10 @@ fn check_single_rule(
     header_cache: &mut HashMap<String, HashSet<String>>,
     output_columns: &mut HashMap<String, HashSet<String>>,
 ) -> Result<PrecheckReport, String> {
+    if rule.is_sql_check() {
+        return check_sql_rule(rule, folder_path, slot_file_map);
+    }
+
     let mut warnings = Vec::new();
     let mut missing_left_columns = Vec::new();
     let mut missing_right_columns = Vec::new();
@@ -408,9 +627,18 @@ fn check_single_rule(
         }
     }
 
+    let (unmatched_ok, pass_condition_summary) = if let Some(cond) = &rule.pass_condition {
+        (
+            cond.evaluate(unmatched_left_key_count),
+            Some(cond.describe(unmatched_left_key_count).replace("rows", "unmatched keys")),
+        )
+    } else {
+        (unmatched_left_key_count == 0, None)
+    };
+
     let passed = missing_left_columns.is_empty()
         && missing_right_columns.is_empty()
-        && unmatched_left_key_count == 0
+        && unmatched_ok
         && duplicate_right_key_count == 0
         && warnings.is_empty();
 
@@ -423,5 +651,7 @@ fn check_single_rule(
         duplicate_right_key_count,
         warnings,
         passed,
+        sql_row_count: None,
+        pass_condition_summary,
     })
 }

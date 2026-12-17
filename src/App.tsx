@@ -45,20 +45,32 @@ function fileBaseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-const LAST_SESSION_STORAGE_KEY = "tat_csv_analyser_last_session_v1";
+const LAST_SESSION_STORAGE_PREFIX = "tat_csv_analyser_last_session_v2::";
 
-function loadSavedSession(): SessionContext {
+function sessionStorageKey(configDir: string): string {
+  return `${LAST_SESSION_STORAGE_PREFIX}${configDir.trim().toLowerCase()}`;
+}
+
+function emptySession(): SessionContext {
+  return { active_file_set: null, folder_path: null, slot_files: {} };
+}
+
+function loadSavedSessionForConfig(
+  configDir: string,
+  validFileSets: Set<string>
+): SessionContext {
   try {
-    const raw = window.localStorage.getItem(LAST_SESSION_STORAGE_KEY);
+    const raw = window.localStorage.getItem(sessionStorageKey(configDir));
     if (!raw) {
-      return { active_file_set: null, folder_path: null, slot_files: {} };
+      return emptySession();
     }
     const parsed = JSON.parse(raw) as Partial<SessionContext>;
+    const savedFs =
+      typeof parsed.active_file_set === "string"
+        ? parsed.active_file_set
+        : null;
     return {
-      active_file_set:
-        typeof parsed.active_file_set === "string"
-          ? parsed.active_file_set
-          : null,
+      active_file_set: savedFs && validFileSets.has(savedFs) ? savedFs : null,
       folder_path:
         typeof parsed.folder_path === "string" ? parsed.folder_path : null,
       slot_files:
@@ -67,13 +79,20 @@ function loadSavedSession(): SessionContext {
           : {},
     };
   } catch {
-    return { active_file_set: null, folder_path: null, slot_files: {} };
+    return emptySession();
   }
 }
 
-function saveSession(next: SessionContext): void {
+function saveSessionForConfig(
+  configDir: string | null | undefined,
+  next: SessionContext
+): void {
+  if (!configDir) return;
   try {
-    window.localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(
+      sessionStorageKey(configDir),
+      JSON.stringify(next)
+    );
   } catch {
     // Ignore storage quota or private-mode errors
   }
@@ -85,7 +104,10 @@ export const App: React.FC = () => {
     null
   );
   const [configError, setConfigError] = useState<string | null>(null);
-  const [session, setSession] = useState<SessionContext>(loadSavedSession);
+  const [session, setSession] = useState<SessionContext>(emptySession);
+  const [sessionHydratedConfigDir, setSessionHydratedConfigDir] = useState<
+    string | null
+  >(null);
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
   const [fileSetEditorOpen, setFileSetEditorOpen] = useState<boolean>(false);
@@ -113,10 +135,15 @@ export const App: React.FC = () => {
         { configDir: null }
       );
       setWorkspace(payload);
+      if (payload.config_dir && payload.config_dir !== sessionHydratedConfigDir) {
+        const validSets = new Set(Object.keys(payload.file_sets.file_sets));
+        setSession(loadSavedSessionForConfig(payload.config_dir, validSets));
+        setSessionHydratedConfigDir(payload.config_dir);
+      }
     } catch (err) {
       setConfigError(String(err));
     }
-  }, []);
+  }, [sessionHydratedConfigDir]);
 
   useEffect(() => {
     loadConfig();
@@ -522,7 +549,7 @@ export const App: React.FC = () => {
         onConfigReload={loadConfig}
         onConfirm={(nextSession) => {
           setSession(nextSession);
-          saveSession(nextSession);
+          saveSessionForConfig(workspace?.config_dir, nextSession);
           setPromptOpen(false);
         }}
         onClose={() => setPromptOpen(false)}

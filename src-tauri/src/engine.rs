@@ -93,6 +93,7 @@ pub fn cache_csv_to_parquet_impl(csv_path: &str, cache_key: &str) -> Result<Stri
 
     let mut df = LazyCsvReader::new(src)
         .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
         .with_infer_schema_length(Some(1000))
         .finish()
         .map_err(|e| format!("Failed to scan CSV {}: {}", csv_path, e))?
@@ -168,6 +169,7 @@ fn load_endpoint_lazy(
     } else {
         LazyCsvReader::new(&csv_path)
             .with_has_header(true)
+            .with_encoding(CsvEncoding::LossyUtf8)
             .with_infer_schema_length(Some(1000))
             .finish()
             .map_err(|e| format!("Failed to scan CSV '{}': {}", csv_path, e))
@@ -181,7 +183,7 @@ fn resolve_rules_to_run<'a>(
     requested_names: &[String],
 ) -> Result<Vec<&'a JoinRule>, String> {
     if requested_names.is_empty() {
-        return Ok(all_rules.iter().collect());
+        return Ok(all_rules.iter().filter(|r| !r.is_sql_check()).collect());
     }
 
     let mut rule_by_name: HashMap<&str, &JoinRule> = HashMap::new();
@@ -1538,6 +1540,7 @@ pub fn inspect_single_csv_impl(csv_path: &str) -> Result<SingleCsvProfilePayload
 
     let mut df = LazyCsvReader::new(src)
         .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
         .with_infer_schema_length(Some(1000))
         .finish()
         .map_err(|e| format!("Failed to scan CSV '{}': {}", csv_path, e))?
@@ -1982,7 +1985,7 @@ fn is_structural_sql_keyword(upper: &str) -> bool {
 /// Rewrites SQL column and table identifiers case-insensitively (Oracle SQL Developer style)
 /// to match the exact casing in the registered Polars tables, while preserving string literals,
 /// comments, SQL keywords, function calls, and `AS` aliases.
-fn rewrite_sql_identifiers_case_insensitive(
+pub(crate) fn rewrite_sql_identifiers_case_insensitive(
     sql: &str,
     table_ci_map: &HashMap<String, String>,
     table_cols_ci: &HashMap<String, HashMap<String, String>>,
@@ -2234,6 +2237,160 @@ fn rewrite_sql_identifiers_case_insensitive(
     out
 }
 
+fn needs_sql_quoting(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return true,
+    }
+    !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Automatically wraps unquoted table names containing spaces or special characters
+/// (e.g. `FROM Equipment Info e` or `JOIN Daily Report.csv r`) in double quotes
+/// (`FROM "Equipment Info" e`) when they match a registered CSV stem.
+pub(crate) fn auto_quote_spaced_table_names(sql: &str, table_ci_map: &HashMap<String, String>) -> String {
+    let mut spaced_tables: Vec<&str> = table_ci_map
+        .values()
+        .map(String::as_str)
+        .filter(|name| needs_sql_quoting(name))
+        .collect();
+    if spaced_tables.is_empty() {
+        return sql.to_string();
+    }
+    // Longest-first so "Equipment Info Daily" matches before "Equipment Info"
+    spaced_tables.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0;
+    let mut expect_table = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Single-quoted string literal: copy verbatim
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            expect_table = false;
+            continue;
+        }
+
+        // Line comment: copy verbatim
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // Block comment: copy verbatim
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // Already double-quoted identifier: copy verbatim
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            expect_table = false;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // Right after FROM or JOIN: try matching any known spaced/special CSV table name
+        if expect_table {
+            let rem = &sql[i..];
+            let mut matched: Option<(&str, usize)> = None;
+            for &tbl in &spaced_tables {
+                if rem.len() >= tbl.len()
+                    && rem.is_char_boundary(tbl.len())
+                    && rem[..tbl.len()].eq_ignore_ascii_case(tbl)
+                {
+                    let mut consumed = tbl.len();
+                    let after_tbl = &rem[consumed..];
+                    if after_tbl.len() >= 4
+                        && after_tbl.is_char_boundary(4)
+                        && after_tbl[..4].eq_ignore_ascii_case(".csv")
+                    {
+                        consumed += 4;
+                    }
+                    let boundary_ok = consumed == rem.len()
+                        || matches!(
+                            rem.as_bytes()[consumed],
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b')' | b'.'
+                        );
+                    if boundary_ok {
+                        matched = Some((tbl, consumed));
+                        break;
+                    }
+                }
+            }
+            if let Some((actual_tbl, consumed)) = matched {
+                out.push('"');
+                out.push_str(actual_tbl);
+                out.push('"');
+                i += consumed;
+                expect_table = false;
+                continue;
+            }
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            out.push_str(word);
+            expect_table = word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("JOIN");
+            continue;
+        }
+
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        expect_table = false;
+    }
+
+    out
+}
+
 /// Runs an ad-hoc Polars SQL query against the currently loaded CSV in CSV Explorer
 /// (registered as both `data` and its filename stem), plus any other CSVs in the
 /// working folder referenced by stem in the query.
@@ -2311,6 +2468,7 @@ pub fn run_explorer_sql_impl(
                 if sql_lower.contains(&st_lower) {
                     if let Ok(other_lf) = LazyCsvReader::new(&entry.path)
                         .with_has_header(true)
+                        .with_encoding(CsvEncoding::LossyUtf8)
                         .with_infer_schema_length(Some(1000))
                         .finish()
                     {
@@ -2329,8 +2487,9 @@ pub fn run_explorer_sql_impl(
         }
     }
 
+    let quoted_sql = auto_quote_spaced_table_names(trimmed_sql, &table_ci_map);
     let rewritten_sql = rewrite_sql_identifiers_case_insensitive(
-        trimmed_sql,
+        &quoted_sql,
         &table_ci_map,
         &table_cols_ci,
         &global_col_ci,
@@ -2466,6 +2625,7 @@ pub fn concat_matching_csvs_impl(
 
     let mut first_lf = LazyCsvReader::new(first_path)
         .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
         .with_infer_schema_length(Some(1000))
         .finish()
         .map_err(|e| format!("Failed to scan CSV '{}': {}", first_name, e))?;
@@ -2499,6 +2659,7 @@ pub fn concat_matching_csvs_impl(
 
         let mut lf = LazyCsvReader::new(p)
             .with_has_header(true)
+            .with_encoding(CsvEncoding::LossyUtf8)
             .with_infer_schema_length(Some(1000))
             .finish()
             .map_err(|e| format!("Failed to scan CSV '{}': {}", fname, e))?;

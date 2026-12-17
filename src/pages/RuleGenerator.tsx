@@ -45,6 +45,9 @@ interface EditableSqlStep {
   keys: JoinKeySpec[];
   left_select_cols: string;
   right_select_cols: string;
+  sql_query: string;
+  pass_mode: string;
+  pass_threshold: number;
 }
 
 const SAMPLE_SQL = `SELECT o.order_id, o.batch_id, o.item_id, o.amount, m.region, c.category, c.unit_limit
@@ -120,6 +123,9 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
       keys: [],
       left_select_cols: "",
       right_select_cols: "",
+      sql_query: "",
+      pass_mode: "",
+      pass_threshold: 0,
     },
   ]);
   const [activeStepIdx, setActiveStepIdx] = useState<number>(0);
@@ -215,8 +221,17 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     () =>
       steps.map((st, idx) => {
         const useFromOut = st.left_from_output.trim().length > 0;
+        const isSqlCheck = st.sql_query.trim().length > 0;
+        const passCond = st.pass_mode
+          ? {
+              mode: st.pass_mode,
+              threshold: Math.max(0, Number(st.pass_threshold) || 0),
+            }
+          : isSqlCheck
+            ? { mode: "zero_rows", threshold: 0 }
+            : undefined;
         return {
-          name: st.name.trim() || `new_join_rule_step${idx + 1}`,
+          name: st.name.trim() || `new_rule_step${idx + 1}`,
           group: st.group.trim() ? st.group.trim() : undefined,
           description: st.description.trim(),
           left: useFromOut
@@ -225,20 +240,22 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
                 alias: st.left_alias.trim() || undefined,
               }
             : {
-                file_set: st.left_file_set.trim(),
-                slot: st.left_slot.trim(),
+                file_set: st.left_file_set.trim() || undefined,
+                slot: st.left_slot.trim() || undefined,
                 alias: st.left_alias.trim() || undefined,
               },
-          right: {
-            file_set: st.right_file_set.trim(),
-            slot: st.right_slot.trim(),
-            alias: st.right_alias.trim() || undefined,
-          },
-          keys: st.keys,
-          join_type: st.join_type,
+          right: isSqlCheck
+            ? {}
+            : {
+                file_set: st.right_file_set.trim(),
+                slot: st.right_slot.trim(),
+                alias: st.right_alias.trim() || undefined,
+              },
+          keys: isSqlCheck ? [] : st.keys,
+          join_type: isSqlCheck ? "sql_check" : st.join_type,
           select_columns: {
-            left: parseCsvList(st.left_select_cols),
-            right: parseCsvList(st.right_select_cols),
+            left: isSqlCheck ? [] : parseCsvList(st.left_select_cols),
+            right: isSqlCheck ? [] : parseCsvList(st.right_select_cols),
           },
           precheck: {
             check_missing_columns: true,
@@ -246,7 +263,13 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
             flag_duplicate_right_keys: true,
             sample_limit: 25,
           },
-          save_as: st.save_as.trim() ? st.save_as.trim() : null,
+          save_as: isSqlCheck
+            ? null
+            : st.save_as.trim()
+              ? st.save_as.trim()
+              : null,
+          sql_query: isSqlCheck ? st.sql_query.trim() : undefined,
+          pass_condition: passCond,
         };
       }),
     [steps]
@@ -306,15 +329,21 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         keys: draft.keys,
         left_select_cols: draft.selected_columns.left.join(", "),
         right_select_cols: draft.selected_columns.right.join(", "),
+        sql_query: draft.sql_query ?? "",
+        pass_mode: draft.pass_condition?.mode ?? "",
+        pass_threshold: draft.pass_condition?.threshold ?? 0,
       }));
 
       setSteps(mapped);
       setActiveStepIdx(0);
       setWarnings(chain.warnings);
+      const isSqlCheckRule = mapped.length === 1 && mapped[0].sql_query.trim().length > 0;
       setStatusMsg(
-        mapped.length > 1
-          ? `Parsed ${mapped.length + 1}-table SQL into a ${mapped.length}-step chained join pipeline.`
-          : "SQL parsed into draft join rule."
+        isSqlCheckRule
+          ? "Parsed non-join SQL into a SQL File Check rule (configure Pass/Fail condition below)."
+          : mapped.length > 1
+            ? `Parsed ${mapped.length + 1}-table SQL into a ${mapped.length}-step chained join pipeline.`
+            : "SQL parsed into draft join rule."
       );
     } catch (err) {
       setError(String(err));
@@ -405,11 +434,12 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
           <div>
             <h2 className="card-title">
               <Code2 size={16} color="#38bdf8" />
-              SQL-to-Join Rule Generator (2 or 3+ Tables)
+              SQL Rule Generator (File Checks, 2-Table, or 3+ Table Joins)
             </h2>
             <div className="muted" style={{ fontSize: 12 }}>
-              Supports single joins and multi-table chained joins (
-              <code>FROM t1 JOIN t2 ON ... JOIN t3 ON ...</code>).
+              Supports single-table SQL file checks (no JOIN required), 2-table
+              joins, and multi-table chained joins (
+              <code>FROM t1 JOIN t2 ON ...</code>).
             </div>
           </div>
           <div className="row-flex">
@@ -648,10 +678,34 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">
-              {isMultiStep
-                ? `Step ${activeStepIdx + 1} of ${steps.length} Editor`
-                : "Rule Editor"}
+              {currentStep.sql_query.trim().length > 0
+                ? "SQL File Check Rule Editor"
+                : isMultiStep
+                  ? `Step ${activeStepIdx + 1} of ${steps.length} Editor`
+                  : "Rule Editor"}
             </h3>
+            {!isMultiStep && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  if (currentStep.sql_query.trim().length > 0) {
+                    updateCurrentStep({ sql_query: "", join_type: "left" });
+                  } else {
+                    updateCurrentStep({
+                      sql_query: sql.trim().replace(/;$/, ""),
+                      join_type: "sql_check",
+                      pass_mode: currentStep.pass_mode || "zero_rows",
+                    });
+                  }
+                }}
+                title="Toggle between structured Join Rule and raw SQL Assertion Check (preserves WHERE / GROUP BY / HAVING)"
+              >
+                {currentStep.sql_query.trim().length > 0
+                  ? "Switch to Join Rule"
+                  : "Save as SQL Check"}
+              </button>
+            )}
           </div>
 
           <datalist id="generator-rule-groups">
@@ -688,21 +742,41 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               />
             </div>
             <div>
-              <label className="field-label">Join Type</label>
-              <select
-                className="select"
-                value={currentStep.join_type}
-                onChange={(e) =>
-                  updateCurrentStep({ join_type: e.target.value })
-                }
-              >
-                <option value="left">left</option>
-                <option value="inner">inner</option>
-                <option value="right">right</option>
-                <option value="full">full</option>
-                <option value="semi">semi</option>
-                <option value="anti">anti</option>
-              </select>
+              <label className="field-label">
+                {currentStep.sql_query.trim().length > 0
+                  ? "Rule Type"
+                  : "Join Type"}
+              </label>
+              {currentStep.sql_query.trim().length > 0 ? (
+                <div
+                  className="chip"
+                  style={{
+                    height: 34,
+                    display: "flex",
+                    alignItems: "center",
+                    fontSize: 12,
+                    borderColor: "rgba(56, 189, 248, 0.45)",
+                    color: "#38bdf8",
+                  }}
+                >
+                  SQL Check (No Join Required)
+                </div>
+              ) : (
+                <select
+                  className="select"
+                  value={currentStep.join_type}
+                  onChange={(e) =>
+                    updateCurrentStep({ join_type: e.target.value })
+                  }
+                >
+                  <option value="left">left</option>
+                  <option value="inner">inner</option>
+                  <option value="right">right</option>
+                  <option value="full">full</option>
+                  <option value="semi">semi</option>
+                  <option value="anti">anti</option>
+                </select>
+              )}
             </div>
           </div>
 
@@ -721,11 +795,91 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
               <label className="field-label">Save Output As (optional)</label>
               <input
                 className="input mono"
+                disabled={currentStep.sql_query.trim().length > 0}
                 value={currentStep.save_as}
                 onChange={(e) => updateCurrentStep({ save_as: e.target.value })}
                 placeholder="e.g. orders_enriched"
               />
             </div>
+          </div>
+
+          {/* Pass / Fail Condition */}
+          <div
+            className="report-card"
+            style={{
+              marginBottom: 10,
+              borderColor: "rgba(56, 189, 248, 0.35)",
+              background: "rgba(56, 189, 248, 0.05)",
+            }}
+          >
+            <div className="grid-2" style={{ alignItems: "end" }}>
+              <div>
+                <label className="field-label">
+                  Pass / Fail Condition{" "}
+                  {currentStep.sql_query.trim().length > 0
+                    ? "(SQL Result Rows)"
+                    : "(Unmatched Left Keys)"}
+                </label>
+                <select
+                  className="select"
+                  value={
+                    currentStep.pass_mode ||
+                    (currentStep.sql_query.trim().length > 0 ? "zero_rows" : "")
+                  }
+                  onChange={(e) =>
+                    updateCurrentStep({ pass_mode: e.target.value })
+                  }
+                >
+                  {currentStep.sql_query.trim().length === 0 && (
+                    <option value="">Default (0 unmatched &amp; 0 dupes)</option>
+                  )}
+                  <option value="zero_rows">
+                    Pass when count == 0 (fail if any rows found)
+                  </option>
+                  <option value="non_empty">
+                    Pass when count &gt; 0 (must have matching rows)
+                  </option>
+                  <option value="lte">Pass when count &lt;= threshold</option>
+                  <option value="gte">Pass when count &gt;= threshold</option>
+                  <option value="eq">Pass when count == threshold</option>
+                  <option value="lt">Pass when count &lt; threshold</option>
+                  <option value="gt">Pass when count &gt; threshold</option>
+                </select>
+              </div>
+              {["eq", "lte", "gte", "lt", "gt"].includes(
+                currentStep.pass_mode
+              ) && (
+                <div>
+                  <label className="field-label">Threshold</label>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={0}
+                    value={currentStep.pass_threshold}
+                    onChange={(e) =>
+                      updateCurrentStep({
+                        pass_threshold: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                  />
+                </div>
+              )}
+            </div>
+            {currentStep.sql_query.trim().length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <label className="field-label">
+                  SQL Check Query (executed during Pre-Analysis Check)
+                </label>
+                <textarea
+                  className="textarea mono"
+                  rows={3}
+                  value={currentStep.sql_query}
+                  onChange={(e) =>
+                    updateCurrentStep({ sql_query: e.target.value })
+                  }
+                />
+              </div>
+            )}
           </div>
 
           {currentStep.left_from_output.trim().length > 0 ? (

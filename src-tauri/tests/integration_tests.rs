@@ -1316,6 +1316,200 @@ fn test_import_config_bundle_and_rules() {
     assert_eq!(reloaded.join_rules.len(), 2);
 }
 
+#[test]
+fn test_non_utf8_latin1_and_bom_csv_support() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("windows_ansi.csv");
+
+    // UTF-8 BOM + Windows-1252 / Latin-1 bytes: 0xB0 (°), 0xB5 (µ), 0xE9 (é), 0x96 (–)
+    let mut bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(b"EQPT_ID,TEMP_");
+    bytes.push(0xB0);
+    bytes.extend_from_slice(b"C,NOTE\nE1,25,Caf");
+    bytes.push(0xE9);
+    bytes.extend_from_slice(b" ");
+    bytes.push(0x96);
+    bytes.extend_from_slice(b" 5");
+    bytes.push(0xB5);
+    bytes.extend_from_slice(b"m\nE2,30,Normal\n");
+    fs::write(&csv_path, &bytes).unwrap();
+
+    // 1. Header reader handles BOM + non-UTF-8 header bytes
+    let headers = tat_csv_analyser_lib::config::read_csv_headers(&csv_path).unwrap();
+    assert_eq!(headers.len(), 3);
+    assert_eq!(headers[0], "EQPT_ID");
+    assert_eq!(headers[2], "NOTE");
+
+    // 2. Single-CSV explorer & Polars parquet caching handle non-UTF-8 bytes cleanly
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    assert_eq!(profile.row_count, 2);
+    assert_eq!(profile.columns.len(), 3);
+
+    let cached = tat_csv_analyser_lib::engine::cache_csv_to_parquet_impl(
+        csv_path.to_str().unwrap(),
+        "test_latin1",
+    )
+    .unwrap();
+    assert!(std::path::Path::new(&cached).is_file());
+}
+
+#[test]
+fn test_explorer_sql_spaced_csv_filenames() {
+    let tmp = tempdir().unwrap();
+    let eqpt_path = tmp.path().join("Equipment Info.csv");
+    let avail_path = tmp.path().join("Availability Data.csv");
+    fs::write(&eqpt_path, "EQPT_ID,GROUP\nE1,ETCH\nE2,LITHO\n").unwrap();
+    fs::write(&avail_path, "eqpt_id,uptime\nE1,99.1\n").unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(eqpt_path.to_str().unwrap()).unwrap();
+
+    // 1. Unquoted CSV filenames with spaces (auto-quoted by engine) + case-insensitive columns
+    let res1 = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "Equipment Info",
+        tmp.path().to_str(),
+        "SELECT e.eqpt_id, a.uptime FROM equipment info e LEFT JOIN availability data.csv a ON e.eqpt_id = a.eqpt_id WHERE a.uptime IS NULL",
+    )
+    .unwrap();
+    assert_eq!(res1.row_count, 1);
+    let page1 = tat_csv_analyser_lib::engine::get_result_page_impl(&res1.result_id, 0, 10).unwrap();
+    assert_eq!(page1.rows[0][0], "E2");
+
+    // 2. Explicitly double-quoted CSV filenames with spaces (as inserted by SQL autocomplete)
+    let res2 = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "Equipment Info",
+        tmp.path().to_str(),
+        r#"SELECT e.eqpt_id, a.uptime FROM "Equipment Info" e INNER JOIN "Availability Data" a ON e.eqpt_id = a.eqpt_id"#,
+    )
+    .unwrap();
+    assert_eq!(res2.row_count, 1);
+    let page2 = tat_csv_analyser_lib::engine::get_result_page_impl(&res2.result_id, 0, 10).unwrap();
+    assert_eq!(page2.rows[0][0], "E1");
+}
+
+#[test]
+fn test_non_join_sql_check_rule_and_pass_conditions() {
+    let tmp = tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Parse a non-join SELECT query in SQL Rule Generator
+    let chain = tat_csv_analyser_lib::sql_converter::generate_rule_chain_from_sql_impl(
+        "SELECT eqpt_id, capacity FROM equipment WHERE capacity <= 0",
+        "oracle",
+    )
+    .unwrap();
+    assert_eq!(chain.steps.len(), 1);
+    assert_eq!(chain.steps[0].join_type, "sql_check");
+    assert!(chain.steps[0].sql_query.as_deref().unwrap().contains("capacity <= 0"));
+
+    // 2. Bootstrap config + CSV with 1 invalid row (capacity = 0)
+    let _ = tat_csv_analyser_lib::config::load_workspace_config_from_dir(cfg_dir.to_str()).unwrap();
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        "equipment".to_string(),
+        tat_csv_analyser_lib::config::SlotSpec {
+            required_columns: vec!["eqpt_id".to_string()],
+        },
+    );
+    tat_csv_analyser_lib::config::upsert_file_set_impl(
+        cfg_dir.to_str(),
+        "Main",
+        "Main files",
+        slots,
+    )
+    .unwrap();
+
+    fs::write(
+        data_dir.join("equipment.csv"),
+        "EQPT_ID,CAPACITY\nE1,100\nE2,0\nE3,50\n",
+    )
+    .unwrap();
+
+    // Save two SQL check rules: strict (rows == 0 -> FAIL) and tolerant (rows <= 1 -> PASS)
+    let strict_rule = serde_json::json!({
+        "name": "check_no_zero_capacity",
+        "group": "Data Quality",
+        "description": "No equipment may have capacity <= 0",
+        "left": { "file_set": "Main", "slot": "equipment" },
+        "right": {},
+        "keys": [],
+        "join_type": "sql_check",
+        "select_columns": { "left": [], "right": [] },
+        "precheck": {
+            "check_missing_columns": true,
+            "flag_unmatched_left_keys": true,
+            "flag_duplicate_right_keys": true,
+            "sample_limit": 10
+        },
+        "save_as": null,
+        "sql_query": "SELECT eqpt_id, capacity FROM equipment WHERE capacity <= 0",
+        "pass_condition": { "mode": "zero_rows", "threshold": 0 }
+    });
+    let tolerant_rule = serde_json::json!({
+        "name": "check_max_one_zero_capacity",
+        "group": "Data Quality",
+        "description": "Allow at most 1 zero-capacity row",
+        "left": { "file_set": "Main", "slot": "equipment" },
+        "right": {},
+        "keys": [],
+        "join_type": "sql_check",
+        "select_columns": { "left": [], "right": [] },
+        "precheck": {
+            "check_missing_columns": true,
+            "flag_unmatched_left_keys": true,
+            "flag_duplicate_right_keys": true,
+            "sample_limit": 10
+        },
+        "save_as": null,
+        "sql_query": "SELECT eqpt_id, capacity FROM equipment WHERE capacity <= 0",
+        "pass_condition": { "mode": "lte", "threshold": 1 }
+    });
+
+    tat_csv_analyser_lib::sql_converter::save_generated_rule_impl(
+        cfg_dir.to_str(),
+        strict_rule,
+        "join_rules.json",
+    )
+    .unwrap();
+    tat_csv_analyser_lib::sql_converter::save_generated_rule_impl(
+        cfg_dir.to_str(),
+        tolerant_rule,
+        "join_rules.json",
+    )
+    .unwrap();
+
+    let reports = tat_csv_analyser_lib::precheck::run_precheck_with_folder_impl(
+        cfg_dir.to_str(),
+        "Main",
+        data_dir.to_str(),
+        &HashMap::new(),
+    )
+    .unwrap();
+
+    let strict_rep = reports
+        .iter()
+        .find(|r| r.rule_name == "check_no_zero_capacity")
+        .unwrap();
+    assert!(!strict_rep.passed);
+    assert_eq!(strict_rep.sql_row_count, Some(1));
+    assert!(!strict_rep.sample_unmatched_keys.is_empty());
+
+    let tol_rep = reports
+        .iter()
+        .find(|r| r.rule_name == "check_max_one_zero_capacity")
+        .unwrap();
+    assert!(tol_rep.passed);
+    assert_eq!(tol_rep.sql_row_count, Some(1));
+}
+
+
+
+
 
 
 

@@ -38,6 +38,12 @@ export interface PrecheckSpec {
   sample_limit: number;
 }
 
+export interface PassCondition {
+  /** "zero_rows" (== 0), "non_empty" (> 0), "eq", "lte", "gte", "lt", "gt" */
+  mode: string;
+  threshold: number;
+}
+
 export interface JoinRule {
   name: string;
   group?: string | null;
@@ -49,6 +55,8 @@ export interface JoinRule {
   select_columns: SelectColumnsSpec;
   precheck: PrecheckSpec;
   save_as?: string | null;
+  sql_query?: string | null;
+  pass_condition?: PassCondition | null;
 }
 
 export interface ExplorerSqlLaunchRequest {
@@ -82,6 +90,8 @@ export interface PrecheckReport {
   duplicate_right_key_count: number;
   warnings: string[];
   passed: boolean;
+  sql_row_count?: number | null;
+  pass_condition_summary?: string | null;
 }
 
 export interface StepExecutionSummary {
@@ -129,6 +139,8 @@ export interface DraftJoinRule {
   join_type: string;
   selected_columns: DraftSelectedColumns;
   save_as?: string | null;
+  sql_query?: string | null;
+  pass_condition?: PassCondition | null;
   warnings: string[];
 }
 

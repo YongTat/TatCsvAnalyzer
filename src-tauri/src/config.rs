@@ -41,14 +41,54 @@ pub struct JoinRulesFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PassCondition {
+    /// "zero_rows" (== 0), "non_empty" (> 0), "eq", "lte", "gte", "lt", "gt"
+    pub mode: String,
+    #[serde(default)]
+    pub threshold: usize,
+}
+
+impl PassCondition {
+    pub fn evaluate(&self, actual: usize) -> bool {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "zero_rows" | "eq_zero" => actual == 0,
+            "non_empty" | "gt_zero" => actual > 0,
+            "eq" | "==" => actual == self.threshold,
+            "lte" | "<=" => actual <= self.threshold,
+            "gte" | ">=" => actual >= self.threshold,
+            "lt" | "<" => actual < self.threshold,
+            "gt" | ">" => actual > self.threshold,
+            _ => actual == 0,
+        }
+    }
+
+    pub fn describe(&self, actual: usize) -> String {
+        let expectation = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "zero_rows" | "eq_zero" => "rows == 0".to_string(),
+            "non_empty" | "gt_zero" => "rows > 0".to_string(),
+            "eq" | "==" => format!("rows == {}", self.threshold),
+            "lte" | "<=" => format!("rows <= {}", self.threshold),
+            "gte" | ">=" => format!("rows >= {}", self.threshold),
+            "lt" | "<" => format!("rows < {}", self.threshold),
+            "gt" | ">" => format!("rows > {}", self.threshold),
+            _ => "rows == 0".to_string(),
+        };
+        format!("Expected {} (got {})", expectation, actual)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinRule {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub left: JoinEndpoint,
+    #[serde(default)]
     pub right: JoinEndpoint,
+    #[serde(default)]
     pub keys: Vec<JoinKeySpec>,
     #[serde(default = "default_join_type")]
     pub join_type: String,
@@ -58,9 +98,24 @@ pub struct JoinRule {
     pub precheck: PrecheckSpec,
     #[serde(default)]
     pub save_as: Option<String>,
+    /// Optional raw Polars SQL query for single-table or multi-table SQL check rules (no JOIN required).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_query: Option<String>,
+    /// Optional user-defined Pass/Fail condition evaluated during Pre-Analysis Check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_condition: Option<PassCondition>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl JoinRule {
+    pub fn is_sql_check(&self) -> bool {
+        self.sql_query
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct JoinEndpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_set: Option<String>,
@@ -180,11 +235,17 @@ fn ensure_writable_dir(dir: &Path) -> bool {
     }
 }
 
+fn is_dev_or_test_exe(exe_path: &Path) -> bool {
+    let normalized = exe_path.to_string_lossy().replace('\\', "/");
+    normalized.contains("/target/debug/") || normalized.contains("/target/release/deps/")
+}
+
 /// Resolves the external `config/` directory:
 /// 1. Explicit `config_dir` argument if provided and non-empty (auto-created if missing).
-/// 2. Existing `<exe_dir>/config`, `<cwd>/config`, or `<cwd>/../config`.
-/// 3. Auto-created `<exe_dir>/config` if writable (portable standalone `.exe` layout).
-/// 4. Fallback to `<LOCALAPPDATA>/TatCsvAnalyser/config` when the `.exe` lives in a read-only folder.
+/// 2. For standalone production executables: `<exe_dir>/config` (used if present, or auto-created
+///    if `<exe_dir>` is writable), falling back to `<LOCALAPPDATA>/TatCsvAnalyser/config` only
+///    when `<exe_dir>` is read-only. Never peeks at `<cwd>/../config`.
+/// 3. For Cargo dev/test binaries: `<cwd>/config` or `<cwd>/../config`.
 pub fn resolve_config_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
     if let Some(dir) = config_dir {
         let trimmed = dir.trim();
@@ -200,33 +261,27 @@ pub fn resolve_config_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let candidate = exe_dir.join("config");
-            if candidate.is_dir() {
-                return Ok(candidate);
-            }
-        }
-    }
+        let dev_or_test = is_dev_or_test_exe(&exe_path);
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let direct = cwd.join("config");
-        if direct.is_dir() {
-            return Ok(direct);
-        }
-        if let Some(parent) = cwd.parent() {
-            let parent_config = parent.join("config");
-            if parent_config.is_dir() {
-                return Ok(parent_config);
+        if !dev_or_test {
+            if let Some(exe_dir) = exe_path.parent() {
+                let portable = exe_dir.join("config");
+                if portable.is_dir() || ensure_writable_dir(&portable) {
+                    return Ok(portable);
+                }
             }
-        }
-    }
-
-    // Standalone zero-config bootstrap: prefer portable `<exe_dir>/config` when writable.
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable = exe_dir.join("config");
-            if ensure_writable_dir(&portable) {
-                return Ok(portable);
+        } else {
+            if let Ok(cwd) = std::env::current_dir() {
+                let direct = cwd.join("config");
+                if direct.is_dir() {
+                    return Ok(direct);
+                }
+                if let Some(parent) = cwd.parent() {
+                    let parent_config = parent.join("config");
+                    if parent_config.is_dir() {
+                        return Ok(parent_config);
+                    }
+                }
             }
         }
     }
@@ -337,6 +392,22 @@ pub fn validate_join_rules(
         }
         if !seen_rule_names.insert(rule_name.to_string()) {
             return Err(format!("Duplicate join rule name detected: '{}'", rule_name));
+        }
+
+        if rule.is_sql_check() {
+            // SQL check rules may target a single table or multiple tables via raw SQL
+            if rule.left.slot_key().is_some() {
+                if let Some(w) = validate_endpoint(
+                    &rule.left,
+                    "left",
+                    rule_name,
+                    file_sets,
+                    &available_outputs,
+                )? {
+                    warnings.push(w);
+                }
+            }
+            continue;
         }
 
         if rule.keys.is_empty() {
@@ -600,6 +671,7 @@ pub fn resolve_slot_file_path_with_folder(
 }
 
 /// Helper to read CSV header columns without scanning the entire file.
+/// Tolerates UTF-8 BOM and non-UTF-8 (Windows-1252 / Latin-1) bytes via lossy decoding.
 pub fn read_csv_headers(path: &Path) -> Result<Vec<String>, String> {
     if !path.is_file() {
         return Err(format!("CSV file does not exist: {}", path.display()));
@@ -609,11 +681,15 @@ pub fn read_csv_headers(path: &Path) -> Result<Vec<String>, String> {
         .from_path(path)
         .map_err(|e| format!("Failed to open CSV {}: {}", path.display(), e))?;
     let headers = reader
-        .headers()
+        .byte_headers()
         .map_err(|e| format!("Failed to read headers from {}: {}", path.display(), e))?;
     Ok(headers
         .iter()
-        .map(|h| h.trim_start_matches('\u{feff}').to_string())
+        .map(|h| {
+            String::from_utf8_lossy(h)
+                .trim_start_matches('\u{feff}')
+                .to_string()
+        })
         .collect())
 }
 

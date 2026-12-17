@@ -87,13 +87,21 @@ const SKIP_ALIAS_KEYWORDS = new Set([
   "OR",
 ]);
 
+function quoteSqlIdent(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+    ? name
+    : `"${name.replace(/"/g, '""')}"`;
+}
+
 function extractAliases(sql: string): Map<string, string> {
   const map = new Map<string, string>();
-  const re = /\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?/gi;
+  const re =
+    /\b(?:FROM|JOIN)\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(sql)) !== null) {
-    const tbl = m[1];
-    const alias = m[2];
+    const tbl = m[1] || m[2];
+    const alias = m[3];
+    if (!tbl) continue;
     map.set(tbl.toLowerCase(), tbl);
     if (alias && !SKIP_ALIAS_KEYWORDS.has(alias.toUpperCase())) {
       map.set(alias.toLowerCase(), tbl);
@@ -105,11 +113,13 @@ function extractAliases(sql: string): Map<string, string> {
 function getCursorContext(sql: string, caret: number) {
   const before = sql.slice(0, caret);
 
-  // Check qualified `qualifier.prefix`
-  const dotMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_]*)$/);
+  // Check qualified `qualifier.prefix` or `"Quoted Table".prefix`
+  const dotMatch = before.match(
+    /(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\.([A-Za-z0-9_]*)$/
+  );
   if (dotMatch) {
-    const qualifier = dotMatch[1];
-    const prefix = dotMatch[2];
+    const qualifier = dotMatch[1] || dotMatch[2];
+    const prefix = dotMatch[3];
     return {
       mode: "qualified" as const,
       qualifier,
@@ -225,6 +235,12 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     if (ctx.mode === "table") {
       if (primaryTableName) {
         pushUnique({
+          label: primaryTableName,
+          insertText: quoteSqlIdent(primaryTableName),
+          kind: "TABLE",
+          meta: "current tab",
+        });
+        pushUnique({
           label: "data",
           insertText: "data",
           kind: "TABLE",
@@ -234,7 +250,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       for (const f of folderCsvs) {
         pushUnique({
           label: f.stem,
-          insertText: f.stem,
+          insertText: quoteSqlIdent(f.stem),
           kind: "TABLE",
           meta: f.name,
         });
@@ -251,7 +267,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       for (const c of cols) {
         pushUnique({
           label: c,
-          insertText: c,
+          insertText: quoteSqlIdent(c),
           kind: "COL",
           meta: resolved,
         });
@@ -261,7 +277,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       for (const c of primaryColumns) {
         pushUnique({
           label: c,
-          insertText: c,
+          insertText: quoteSqlIdent(c),
           kind: "COL",
           meta: primaryTableName || "data",
         });
@@ -271,7 +287,12 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
         const tl = tbl.toLowerCase();
         if (tl === "data" || tl === primaryLow) continue;
         for (const c of headersByStem[tl] ?? []) {
-          pushUnique({ label: c, insertText: c, kind: "COL", meta: tbl });
+          pushUnique({
+            label: c,
+            insertText: quoteSqlIdent(c),
+            kind: "COL",
+            meta: tbl,
+          });
         }
       }
       for (const fn of SQL_FUNCTIONS) {

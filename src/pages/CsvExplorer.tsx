@@ -97,6 +97,9 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
 
   // Ad-hoc Polars SQL Query state
   const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [tableName, setTableName] = useState<string>(
+    initialProfile ? initialProfile.file_name.replace(/\.csv$/i, "") : ""
+  );
   const [sqlText, setSqlText] = useState<string>("SELECT * FROM data LIMIT 100");
   const [sqlRunning, setSqlRunning] = useState<boolean>(false);
   const [sqlError, setSqlError] = useState<string | null>(null);
@@ -161,6 +164,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setProfile(res);
         setSelectedPath(trimmed);
         setPickerExpanded(false);
+        setTableName(res.file_name.replace(/\.csv$/i, ""));
         onTitleChange?.(res.file_name);
         await loadPage(res.result_id, 0, pageLimit, emptyFilter);
         return res;
@@ -183,6 +187,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     initialLoadedRef.current = initialProfile.result_id;
     setProfile(initialProfile);
     setPickerExpanded(false);
+    setTableName(initialProfile.file_name.replace(/\.csv$/i, ""));
     loadPage(initialProfile.result_id, 0, pageLimit, {
       col: "",
       val: "",
@@ -353,7 +358,9 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     setSqlRunning(true);
     setSqlError(null);
     try {
-      const stem = profile.file_name.replace(/\.csv$/i, "");
+      const stem =
+        tableName.trim().replace(/\.csv$/i, "") ||
+        profile.file_name.replace(/\.csv$/i, "");
       const res = await invoke<SqlQueryResultPayload>("run_explorer_sql", {
         resultId: profile.result_id,
         primaryTableName: stem,
@@ -817,14 +824,39 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                       gap: 8,
                     }}
                   >
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      Query table <span className="mono">data</span> or{" "}
-                      <span className="mono">
-                        {profile.file_name.replace(/\.csv$/i, "")}
-                      </span>{" "}
-                      (you can also <span className="mono">JOIN</span> other
-                      CSVs in your working folder by filename stem). Press{" "}
-                      <span className="mono">Ctrl+Enter</span> to run.
+                    <div
+                      className="row-flex muted"
+                      style={{ fontSize: 12, gap: 6, flexWrap: "wrap" }}
+                    >
+                      <span>
+                        Query table <span className="mono">data</span> or
+                      </span>
+                      <input
+                        className="input mono"
+                        value={tableName}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setTableName(next);
+                          const trimmed = next.trim();
+                          if (trimmed) {
+                            onTitleChange?.(trimmed);
+                          }
+                        }}
+                        title="Rename this SQL table (and tab title) to reference it in queries"
+                        placeholder="table_name"
+                        style={{
+                          width: 170,
+                          padding: "2px 7px",
+                          fontSize: 12,
+                          height: 26,
+                          color: "#38bdf8",
+                          borderColor: "rgba(56, 189, 248, 0.35)",
+                        }}
+                      />
+                      <span>
+                        (or <span className="mono">JOIN</span> other folder
+                        CSVs). <span className="mono">Ctrl+Enter</span> to run.
+                      </span>
                     </div>
                     <div className="row-flex" style={{ gap: 6 }}>
                       <button
@@ -872,10 +904,17 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                           className="btn btn-sm"
                           disabled={!sqlText.trim()}
                           onClick={() => {
-                            const stem = profile.file_name.replace(/\.csv$/i, "");
+                            const stem =
+                              tableName.trim().replace(/\.csv$/i, "") ||
+                              profile.file_name.replace(/\.csv$/i, "");
+                            const quotedStem = /^[A-Za-z_][A-Za-z0-9_]*$/.test(
+                              stem
+                            )
+                              ? stem
+                              : `"${stem.replace(/"/g, '""')}"`;
                             const normalized = sqlText.replace(
                               /\b(FROM|JOIN)\s+data\b/gi,
-                              `$1 ${stem}`
+                              `$1 ${quotedStem}`
                             );
                             onSaveAsRule(normalized);
                           }}
@@ -922,7 +961,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                           padding: "2px 7px",
                           color: "var(--text)",
                         }}
-                        onClick={() => insertIntoSql(c)}
+                        onClick={() =>
+                          insertIntoSql(
+                            /^[A-Za-z_][A-Za-z0-9_]*$/.test(c)
+                              ? c
+                              : `"${c.replace(/"/g, '""')}"`
+                          )
+                        }
                         title={`Insert ${c}`}
                       >
                         {c}
@@ -936,7 +981,10 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                     value={sqlText}
                     onChange={setSqlText}
                     onRunShortcut={() => handleRunSql()}
-                    primaryTableName={profile.file_name.replace(/\.csv$/i, "")}
+                    primaryTableName={
+                      tableName.trim().replace(/\.csv$/i, "") ||
+                      profile.file_name.replace(/\.csv$/i, "")
+                    }
                     primaryColumns={profile.columns}
                     folderCsvs={folderCsvs}
                     placeholder="SELECT * FROM data WHERE ... LIMIT 100  (Ctrl+Space for suggestions, Ctrl+Enter to run)"

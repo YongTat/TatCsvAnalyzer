@@ -123,6 +123,9 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   const [flagUnmatched, setFlagUnmatched] = useState(true);
   const [flagDuplicates, setFlagDuplicates] = useState(true);
   const [sampleLimit, setSampleLimit] = useState(25);
+  const [sqlQuery, setSqlQuery] = useState("");
+  const [passMode, setPassMode] = useState("");
+  const [passThreshold, setPassThreshold] = useState(0);
 
   // Multi-table chain builder state (3+ tables)
   const [chainName, setChainName] = useState("multi_table_join");
@@ -185,6 +188,9 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setFlagUnmatched(rule.precheck?.flag_unmatched_left_keys ?? true);
     setFlagDuplicates(rule.precheck?.flag_duplicate_right_keys ?? true);
     setSampleLimit(rule.precheck?.sample_limit ?? 25);
+    setSqlQuery(rule.sql_query ?? "");
+    setPassMode(rule.pass_condition?.mode ?? "");
+    setPassThreshold(rule.pass_condition?.threshold ?? 0);
     setError(null);
     setStatusMsg(asCopy ? `Duplicated '${rule.name}' as new draft.` : null);
   };
@@ -197,6 +203,9 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setDescription("");
     setJoinType("left");
     setSaveAs("");
+    setSqlQuery("");
+    setPassMode("");
+    setPassThreshold(0);
     setLeft({
       mode: "slot",
       file_set: defaultFs,
@@ -345,18 +354,24 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     return Array.from(new Set([...configured, ...stems]));
   };
 
-  const draftRule: JoinRule = useMemo(
-    () => ({
+  const draftRule: JoinRule = useMemo(() => {
+    const isSqlCheck = sqlQuery.trim().length > 0;
+    const passCond = passMode
+      ? { mode: passMode, threshold: Math.max(0, Number(passThreshold) || 0) }
+      : isSqlCheck
+        ? { mode: "zero_rows", threshold: 0 }
+        : undefined;
+    return {
       name: name.trim() || "unnamed_rule",
       group: group.trim() ? group.trim() : undefined,
       description: description.trim(),
       left: fromEndpointDraft(left),
-      right: fromEndpointDraft(right),
-      keys,
-      join_type: joinType,
+      right: isSqlCheck ? {} : fromEndpointDraft(right),
+      keys: isSqlCheck ? [] : keys,
+      join_type: isSqlCheck ? "sql_check" : joinType,
       select_columns: {
-        left: parseCsvList(leftCols),
-        right: parseCsvList(rightCols),
+        left: isSqlCheck ? [] : parseCsvList(leftCols),
+        right: isSqlCheck ? [] : parseCsvList(rightCols),
       },
       precheck: {
         check_missing_columns: checkMissing,
@@ -364,25 +379,29 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
         flag_duplicate_right_keys: flagDuplicates,
         sample_limit: sampleLimit,
       },
-      save_as: saveAs.trim() ? saveAs.trim() : null,
-    }),
-    [
-      name,
-      group,
-      description,
-      left,
-      right,
-      keys,
-      joinType,
-      leftCols,
-      rightCols,
-      checkMissing,
-      flagUnmatched,
-      flagDuplicates,
-      sampleLimit,
-      saveAs,
-    ]
-  );
+      save_as: isSqlCheck ? null : saveAs.trim() ? saveAs.trim() : null,
+      sql_query: isSqlCheck ? sqlQuery.trim() : undefined,
+      pass_condition: passCond,
+    };
+  }, [
+    name,
+    group,
+    description,
+    left,
+    right,
+    keys,
+    joinType,
+    leftCols,
+    rightCols,
+    checkMissing,
+    flagUnmatched,
+    flagDuplicates,
+    sampleLimit,
+    saveAs,
+    sqlQuery,
+    passMode,
+    passThreshold,
+  ]);
 
   // Build ordered JoinRule[] from the Multi-Table Chain Builder
   const generatedChainRules: JoinRule[] = useMemo(() => {
@@ -1723,7 +1742,9 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
             </div>
 
             <div className="report-card" style={{ marginBottom: 12 }}>
-              <div className="field-label">Pre-Analysis Checks</div>
+              <div className="field-label">
+                Pre-Analysis Checks &amp; Pass / Fail Condition
+              </div>
               <div className="row-flex" style={{ fontSize: 12, gap: 16 }}>
                 <label className="row-flex" style={{ gap: 6 }}>
                   <input
@@ -1763,6 +1784,67 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
                     }
                   />
                 </label>
+              </div>
+
+              <div className="grid-2" style={{ marginTop: 10, alignItems: "end" }}>
+                <div>
+                  <label className="field-label">
+                    Pass / Fail Condition{" "}
+                    {sqlQuery.trim().length > 0
+                      ? "(SQL Result Rows)"
+                      : "(Unmatched Left Keys)"}
+                  </label>
+                  <select
+                    className="select"
+                    value={passMode}
+                    onChange={(e) => setPassMode(e.target.value)}
+                  >
+                    <option value="">
+                      Default (0 unmatched / 0 SQL rows)
+                    </option>
+                    <option value="zero_rows">
+                      Pass when count == 0 (fail if any rows found)
+                    </option>
+                    <option value="non_empty">
+                      Pass when count &gt; 0 (must return rows)
+                    </option>
+                    <option value="lte">Pass when count &lt;= threshold</option>
+                    <option value="gte">Pass when count &gt;= threshold</option>
+                    <option value="eq">Pass when count == threshold</option>
+                    <option value="lt">Pass when count &lt; threshold</option>
+                    <option value="gt">Pass when count &gt; threshold</option>
+                  </select>
+                </div>
+                {["eq", "lte", "gte", "lt", "gt"].includes(passMode) && (
+                  <div>
+                    <label className="field-label">Threshold</label>
+                    <input
+                      type="number"
+                      className="input mono"
+                      min={0}
+                      value={passThreshold}
+                      onChange={(e) =>
+                        setPassThreshold(
+                          Math.max(0, Number(e.target.value) || 0)
+                        )
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div style={{ marginTop: 10 }}>
+                <label className="field-label">
+                  SQL Check Query (optional — leave blank for standard Join
+                  Rule; fill for single-table or custom SQL checks)
+                </label>
+                <textarea
+                  className="textarea mono"
+                  rows={3}
+                  value={sqlQuery}
+                  onChange={(e) => setSqlQuery(e.target.value)}
+                  placeholder="e.g. SELECT * FROM equipment WHERE capacity <= 0"
+                />
               </div>
             </div>
 

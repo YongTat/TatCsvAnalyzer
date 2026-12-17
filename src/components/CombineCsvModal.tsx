@@ -36,6 +36,7 @@ export const CombineCsvModal: React.FC<CombineCsvModalProps> = ({
 }) => {
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [search, setSearch] = useState<string>("");
+  const [tableName, setTableName] = useState<string>("combined_data");
   const [addSourceCol, setAddSourceCol] = useState<boolean>(true);
   const [ignoreCase, setIgnoreCase] = useState<boolean>(true);
   const [running, setRunning] = useState<boolean>(false);
@@ -85,7 +86,7 @@ export const CombineCsvModal: React.FC<CombineCsvModalProps> = ({
     setError(null);
     setStatusMsg(null);
     try {
-      const result = await invoke<ConcatCsvResultPayload>(
+      const rawResult = await invoke<ConcatCsvResultPayload>(
         "concat_matching_csvs",
         {
           csvPaths: selectedPaths,
@@ -94,10 +95,21 @@ export const CombineCsvModal: React.FC<CombineCsvModalProps> = ({
         }
       );
 
+      const cleanName =
+        tableName.trim().replace(/\.csv$/i, "") ||
+        `combined_${rawResult.file_count}_files`;
+      const result: ConcatCsvResultPayload = {
+        ...rawResult,
+        profile: {
+          ...rawResult.profile,
+          file_name: cleanName,
+        },
+      };
+
       if (exportImmediately) {
         const dest = await save({
           title: "Save Combined CSV",
-          defaultPath: `combined_${result.file_count}_files.csv`,
+          defaultPath: `${cleanName}.csv`,
           filters: [{ name: "CSV", extensions: ["csv"] }],
         });
         if (dest) {
@@ -320,6 +332,27 @@ export const CombineCsvModal: React.FC<CombineCsvModalProps> = ({
             </div>
           </div>
         )}
+
+        {/* Output SQL Table / Tab Name */}
+        <div style={{ marginBottom: 12 }}>
+          <label className="field-label" style={{ marginBottom: 4 }}>
+            SQL Table / Tab Name
+          </label>
+          <input
+            className="input mono"
+            value={tableName}
+            onChange={(e) => setTableName(e.target.value)}
+            placeholder="e.g. combined_orders"
+            style={{ fontSize: 12 }}
+          />
+          <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+            Use this name in SQL queries (e.g.{" "}
+            <code className="mono">
+              SELECT * FROM {tableName.trim() || "combined_data"}
+            </code>
+            ) — you can also rename it anytime in the SQL Query tab.
+          </div>
+        </div>
 
         {/* Options */}
         <div

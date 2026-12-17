@@ -90,6 +90,12 @@ function resolveSlotCsvPath(
   return match ? match.path : null;
 }
 
+function quoteSqlIdent(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+    ? name
+    : `"${name.replace(/"/g, '""')}"`;
+}
+
 function buildSqlAndCsvForReport(
   report: PrecheckReport,
   workspace: WorkspaceConfigPayload | null,
@@ -106,14 +112,29 @@ function buildSqlAndCsvForReport(
     if (!csvPath) return null;
     return {
       csvPath,
-      sql: `SELECT *\nFROM ${slotName}\nLIMIT 200`,
+      sql: `SELECT *\nFROM ${quoteSqlIdent(slotName)}\nLIMIT 200`,
     };
   }
 
-  // 2. Join rule check (supports single or chained 3+ table rules)
+  // 2. Join or SQL check rule (supports single-table SQL checks, 2-table, or chained 3+ table rules)
   const rules = workspace?.join_rules ?? [];
   const rule = rules.find((r) => r.name === report.rule_name);
   if (!rule) return null;
+
+  if (rule.sql_query && rule.sql_query.trim()) {
+    const targetPath =
+      resolveSlotCsvPath(
+        rule.left.file_set,
+        rule.left.slot,
+        session,
+        folderCsvs
+      ) ?? folderCsvs[0]?.path;
+    if (!targetPath) return null;
+    return {
+      csvPath: targetPath,
+      sql: rule.sql_query.trim(),
+    };
+  }
 
   // Walk upstream `from_output` chain if present
   const chain: JoinRule[] = [rule];
@@ -154,10 +175,10 @@ function buildSqlAndCsvForReport(
     rightSlot &&
     rule.keys.length > 0
   ) {
-    const rKeys = rule.keys.map((k) => k.right).join(", ");
+    const rKeys = rule.keys.map((k) => quoteSqlIdent(k.right)).join(", ");
     return {
       csvPath: rightPath,
-      sql: `-- Inspect duplicate keys in ${rightSlot} (from check: ${rule.name})\nSELECT ${rKeys}, COUNT(*) AS dup_count\nFROM ${rightSlot}\nGROUP BY ${rKeys}\nHAVING COUNT(*) > 1\nORDER BY dup_count DESC\nLIMIT 200`,
+      sql: `-- Inspect duplicate keys in ${rightSlot} (from check: ${rule.name})\nSELECT ${rKeys}, COUNT(*) AS dup_count\nFROM ${quoteSqlIdent(rightSlot)}\nGROUP BY ${rKeys}\nHAVING COUNT(*) > 1\nORDER BY dup_count DESC\nLIMIT 200`,
     };
   }
 
@@ -183,23 +204,28 @@ function buildSqlAndCsvForReport(
     const onClauses =
       step.keys.length > 0
         ? step.keys
-            .map((k) => `${baseAlias}.${k.left} = ${rAlias}.${k.right}`)
+            .map(
+              (k) =>
+                `${baseAlias}.${quoteSqlIdent(k.left)} = ${rAlias}.${quoteSqlIdent(k.right)}`
+            )
             .join(" AND ")
         : "1 = 1";
-    joinLines.push(`${sqlJoin} ${rSlot} ${rAlias}\n  ON ${onClauses}`);
+    joinLines.push(
+      `${sqlJoin} ${quoteSqlIdent(rSlot)} ${rAlias}\n  ON ${onClauses}`
+    );
   });
 
   if (report.unmatched_left_key_count > 0 && rule.keys.length > 0) {
-    const firstRightKey = rule.keys[0].right;
+    const firstRightKey = quoteSqlIdent(rule.keys[0].right);
     return {
       csvPath: primaryPath,
-      sql: `-- Unmatched left rows from check: ${rule.name}\nSELECT ${baseAlias}.*\nFROM ${baseSlot} ${baseAlias}\n${joinLines.join("\n")}\nWHERE ${lastRightAlias}.${firstRightKey} IS NULL\nLIMIT 200`,
+      sql: `-- Unmatched left rows from check: ${rule.name}\nSELECT ${baseAlias}.*\nFROM ${quoteSqlIdent(baseSlot)} ${baseAlias}\n${joinLines.join("\n")}\nWHERE ${lastRightAlias}.${firstRightKey} IS NULL\nLIMIT 200`,
     };
   }
 
   return {
     csvPath: primaryPath,
-    sql: `-- Query for check: ${rule.name}\nSELECT *\nFROM ${baseSlot} ${baseAlias}\n${joinLines.join("\n")}\nLIMIT 200`,
+    sql: `-- Query for check: ${rule.name}\nSELECT *\nFROM ${quoteSqlIdent(baseSlot)} ${baseAlias}\n${joinLines.join("\n")}\nLIMIT 200`,
   };
 }
 
@@ -921,45 +947,75 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
                               </div>
                             )}
 
-                            {!report.rule_name.startsWith("slot:") && (
-                              <div
-                                className="row-flex"
-                                style={{ marginTop: 6, fontSize: 12 }}
-                              >
-                                <div>
-                                  Unmatched Left Keys:{" "}
-                                  <strong
-                                    style={{
-                                      color:
-                                        report.unmatched_left_key_count > 0
-                                          ? "var(--warn)"
-                                          : "var(--success)",
-                                    }}
-                                  >
-                                    {report.unmatched_left_key_count.toLocaleString()}
-                                  </strong>
+                            {!report.rule_name.startsWith("slot:") &&
+                              (report.sql_row_count != null ? (
+                                <div
+                                  className="row-flex"
+                                  style={{ marginTop: 6, fontSize: 12, gap: 14 }}
+                                >
+                                  <div>
+                                    SQL Result Rows:{" "}
+                                    <strong
+                                      style={{
+                                        color: report.passed
+                                          ? "var(--success)"
+                                          : "var(--warn)",
+                                      }}
+                                    >
+                                      {report.sql_row_count.toLocaleString()}
+                                    </strong>
+                                  </div>
+                                  {report.pass_condition_summary && (
+                                    <span className="muted">
+                                      ({report.pass_condition_summary})
+                                    </span>
+                                  )}
                                 </div>
-                                <div>
-                                  Duplicate Right Key Groups:{" "}
-                                  <strong
-                                    style={{
-                                      color:
-                                        report.duplicate_right_key_count > 0
-                                          ? "var(--warn)"
-                                          : "var(--success)",
-                                    }}
-                                  >
-                                    {report.duplicate_right_key_count.toLocaleString()}
-                                  </strong>
+                              ) : (
+                                <div
+                                  className="row-flex"
+                                  style={{ marginTop: 6, fontSize: 12 }}
+                                >
+                                  <div>
+                                    Unmatched Left Keys:{" "}
+                                    <strong
+                                      style={{
+                                        color:
+                                          report.unmatched_left_key_count > 0
+                                            ? "var(--warn)"
+                                            : "var(--success)",
+                                      }}
+                                    >
+                                      {report.unmatched_left_key_count.toLocaleString()}
+                                    </strong>
+                                  </div>
+                                  <div>
+                                    Duplicate Right Key Groups:{" "}
+                                    <strong
+                                      style={{
+                                        color:
+                                          report.duplicate_right_key_count > 0
+                                            ? "var(--warn)"
+                                            : "var(--success)",
+                                      }}
+                                    >
+                                      {report.duplicate_right_key_count.toLocaleString()}
+                                    </strong>
+                                  </div>
+                                  {report.pass_condition_summary && (
+                                    <span className="muted">
+                                      ({report.pass_condition_summary})
+                                    </span>
+                                  )}
                                 </div>
-                              </div>
-                            )}
+                              ))}
 
                             {report.sample_unmatched_keys.length > 0 && (
                               <div style={{ marginTop: 8 }}>
                                 <div className="muted" style={{ fontSize: 11 }}>
-                                  Sample Unmatched Left Keys (
-                                  {report.sample_unmatched_keys.length}):
+                                  {report.sql_row_count != null
+                                    ? `Sample Failing Rows (${report.sample_unmatched_keys.length}):`
+                                    : `Sample Unmatched Left Keys (${report.sample_unmatched_keys.length}):`}
                                 </div>
                                 <div className="chip-list">
                                   {report.sample_unmatched_keys.map((k, idx) => (

@@ -1,5 +1,5 @@
 use crate::config::{
-    resolve_config_dir, JoinKeySpec, JoinRule, JoinRulesFile, LocalOverridesFile,
+    resolve_config_dir, JoinKeySpec, JoinRule, JoinRulesFile, LocalOverridesFile, PassCondition,
 };
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
@@ -57,6 +57,10 @@ pub struct DraftJoinRule {
     pub selected_columns: DraftSelectedColumns,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_condition: Option<PassCondition>,
     pub warnings: Vec<String>,
 }
 
@@ -360,7 +364,45 @@ pub fn generate_rule_chain_from_sql_impl(
     }
 
     if first_from.joins.is_empty() {
-        return Err("SELECT query must contain at least one JOIN ... ON clause.".to_string());
+        let (base_table, base_alias) =
+            table_factor_name_and_alias(&first_from.relation, &mut Vec::new());
+        let clean_sql = trimmed.trim_end_matches(';').trim().to_string();
+        let slug: String = base_table
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let rule_name = format!("check_{}", slug.trim_matches('_'));
+        let step = DraftJoinRule {
+            name: rule_name.clone(),
+            description: format!("SQL file check on {}", base_table),
+            left_alias: base_alias,
+            right_alias: String::new(),
+            left_file_set: String::new(),
+            left_slot: base_table,
+            left_from_output: None,
+            right_file_set: String::new(),
+            right_slot: String::new(),
+            keys: Vec::new(),
+            join_type: "sql_check".to_string(),
+            selected_columns: DraftSelectedColumns {
+                left: Vec::new(),
+                right: Vec::new(),
+                unqualified: Vec::new(),
+            },
+            save_as: None,
+            sql_query: Some(clean_sql),
+            pass_condition: Some(PassCondition {
+                mode: "zero_rows".to_string(),
+                threshold: 0,
+            }),
+            warnings: Vec::new(),
+        };
+        return Ok(DraftJoinChain {
+            chain_name: rule_name,
+            steps: vec![step],
+            warnings: Vec::new(),
+        });
     }
 
     let (base_table, base_alias) = table_factor_name_and_alias(&first_from.relation, &mut warnings);
@@ -605,6 +647,8 @@ pub fn generate_rule_chain_from_sql_impl(
                 },
             },
             save_as,
+            sql_query: None,
+            pass_condition: None,
             warnings: Vec::new(),
         });
     }
@@ -706,7 +750,7 @@ pub fn upsert_join_rule_impl(
     if new_rule.name.trim().is_empty() {
         return Err("Join rule name cannot be empty.".to_string());
     }
-    if new_rule.keys.is_empty() {
+    if !new_rule.is_sql_check() && new_rule.keys.is_empty() {
         return Err("Join rule must have at least one join key.".to_string());
     }
 
@@ -896,7 +940,7 @@ pub fn save_rule_chain_impl(
         if rule.name.trim().is_empty() {
             return Err("Every step in the chain must have a non-empty rule name.".to_string());
         }
-        if rule.keys.is_empty() {
+        if !rule.is_sql_check() && rule.keys.is_empty() {
             return Err(format!(
                 "Step '{}' must define at least one join key.",
                 rule.name
