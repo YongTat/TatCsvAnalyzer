@@ -1507,6 +1507,56 @@ fn test_non_join_sql_check_rule_and_pass_conditions() {
     assert_eq!(tol_rep.sql_row_count, Some(1));
 }
 
+#[test]
+fn test_excel_export_and_inspect_roundtrip() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("sample.csv");
+    let xlsx_path = tmp.path().join("exported.xlsx");
+    fs::write(
+        &csv_path,
+        "EQPT_ID,GROUP_NAME,CAPACITY\nE1,ETCH,100\nE2,ETCH,250\nE3,LITHO,150\n",
+    )
+    .unwrap();
+
+    // 1. Inspect CSV and export it to .xlsx
+    let csv_profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    let exported = tat_csv_analyser_lib::engine::export_result_impl(
+        &csv_profile.result_id,
+        xlsx_path.to_str().unwrap(),
+        "xlsx",
+    )
+    .unwrap();
+    assert!(std::path::Path::new(&exported).is_file());
+
+    // 2. List Excel sheets and inspect Sheet1
+    let sheets =
+        tat_csv_analyser_lib::engine::list_excel_sheets_impl(xlsx_path.to_str().unwrap()).unwrap();
+    assert_eq!(sheets.len(), 1);
+
+    let xl_profile = tat_csv_analyser_lib::engine::inspect_excel_sheet_impl(
+        xlsx_path.to_str().unwrap(),
+        Some(&sheets[0]),
+        1,
+    )
+    .unwrap();
+    assert_eq!(xl_profile.row_count, 3);
+    assert_eq!(xl_profile.columns, vec!["EQPT_ID", "GROUP_NAME", "CAPACITY"]);
+
+    // 3. Run a Polars SQL aggregation directly on the loaded Excel sheet (verifies numeric typing)
+    let sql_res = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &xl_profile.result_id,
+        &sheets[0],
+        None,
+        "SELECT group_name, SUM(capacity) AS total_cap FROM data WHERE group_name = 'ETCH' GROUP BY group_name",
+    )
+    .unwrap();
+    assert_eq!(sql_res.row_count, 1);
+    let page = tat_csv_analyser_lib::engine::get_result_page_impl(&sql_res.result_id, 0, 10).unwrap();
+    assert_eq!(page.rows[0], vec!["ETCH", "350"]);
+}
+
+
 
 
 

@@ -47,6 +47,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isExcelPath(path: string): boolean {
+  return /\.(xlsx|xls|xlsb|ods)$/i.test(path.trim());
+}
+
 export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   folderPath,
   folderCsvs,
@@ -56,6 +60,9 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   onTitleChange,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>("");
+  const [excelSheets, setExcelSheets] = useState<string[]>([]);
+  const [excelSheet, setExcelSheet] = useState<string>("");
+  const [excelHeaderRow, setExcelHeaderRow] = useState<number>(1);
   const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(
     initialProfile
   );
@@ -137,7 +144,11 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   );
 
   const runInspect = useCallback(
-    async (pathToInspect: string) => {
+    async (
+      pathToInspect: string,
+      sheetOverride?: string,
+      headerRowOverride?: number
+    ) => {
       const trimmed = pathToInspect.trim();
       if (!trimmed) return;
       setInspecting(true);
@@ -155,16 +166,38 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       setAppliedFilter(emptyFilter);
 
       try {
-        const res = await invoke<SingleCsvProfilePayload>(
-          "inspect_single_csv",
-          {
+        let res: SingleCsvProfilePayload;
+        if (isExcelPath(trimmed)) {
+          const sheets = await invoke<string[]>("list_excel_sheets", {
+            excelPath: trimmed,
+          });
+          setExcelSheets(sheets);
+          const chosenSheet =
+            sheetOverride && sheets.includes(sheetOverride)
+              ? sheetOverride
+              : sheets[0] ?? "";
+          const hdr = Math.max(1, headerRowOverride ?? 1);
+          setExcelSheet(chosenSheet);
+          setExcelHeaderRow(hdr);
+          res = await invoke<SingleCsvProfilePayload>("inspect_excel_sheet", {
+            excelPath: trimmed,
+            sheetName: chosenSheet || null,
+            headerRow: hdr,
+          });
+          setTableName(chosenSheet || "excel_sheet");
+        } else {
+          setExcelSheets([]);
+          setExcelSheet("");
+          setExcelHeaderRow(1);
+          res = await invoke<SingleCsvProfilePayload>("inspect_single_csv", {
             csvPath: trimmed,
-          }
-        );
+          });
+          setTableName(res.file_name.replace(/\.csv$/i, ""));
+        }
+
         setProfile(res);
         setSelectedPath(trimmed);
         setPickerExpanded(false);
-        setTableName(res.file_name.replace(/\.csv$/i, ""));
         onTitleChange?.(res.file_name);
         await loadPage(res.result_id, 0, pageLimit, emptyFilter);
         return res;
@@ -248,8 +281,15 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     const picked = await open({
       multiple: false,
       directory: false,
-      title: "Select any CSV file to inspect",
-      filters: [{ name: "CSV Files", extensions: ["csv", "txt"] }],
+      title: "Select any CSV or Excel file to inspect",
+      filters: [
+        {
+          name: "CSV & Excel Files",
+          extensions: ["csv", "txt", "xlsx", "xls", "xlsb", "ods"],
+        },
+        { name: "CSV Files", extensions: ["csv", "txt"] },
+        { name: "Excel Workbooks", extensions: ["xlsx", "xls", "xlsb", "ods"] },
+      ],
     });
     if (typeof picked === "string" && picked.trim().length > 0) {
       setSelectedPath(picked);
@@ -312,11 +352,14 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     }
   };
 
-  const handleExport = async (format: "csv" | "parquet") => {
+  const handleExport = async (format: "csv" | "xlsx" | "parquet") => {
     if (!profile) return;
+    const baseName = profile.file_name
+      .replace(/\.(csv|xlsx|xls|xlsb|ods)$/i, "")
+      .replace(/[\\/:*?"<>|]+/g, "_");
     const dest = await save({
       title: `Export ${profile.file_name} as ${format.toUpperCase()}`,
-      defaultPath: `${profile.file_name.replace(/\.csv$/i, "")}.${format}`,
+      defaultPath: `${baseName}.${format}`,
       filters: [{ name: format.toUpperCase(), extensions: [format] }],
     });
     if (!dest) return;
@@ -396,7 +439,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     });
   };
 
-  const handleExportSql = async (format: "csv" | "parquet") => {
+  const handleExportSql = async (format: "csv" | "xlsx" | "parquet") => {
     if (!sqlResult) return;
     const dest = await save({
       title: `Export SQL Result as ${format.toUpperCase()}`,
@@ -510,9 +553,67 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                     </>
                   )}
                 </button>
+                {excelSheets.length > 0 && (
+                  <>
+                    <select
+                      className="select"
+                      style={{
+                        width: "auto",
+                        minWidth: 120,
+                        maxWidth: 200,
+                        height: 28,
+                        padding: "2px 8px",
+                        fontSize: 12,
+                      }}
+                      value={excelSheet}
+                      disabled={inspecting}
+                      title="Select Excel worksheet"
+                      onChange={(e) => {
+                        const nextSheet = e.target.value;
+                        setExcelSheet(nextSheet);
+                        runInspect(profile.file_path, nextSheet, excelHeaderRow);
+                      }}
+                    >
+                      {excelSheets.map((sh) => (
+                        <option key={sh} value={sh}>
+                          Sheet: {sh}
+                        </option>
+                      ))}
+                    </select>
+                    <label
+                      className="row-flex muted"
+                      style={{ fontSize: 11, gap: 4 }}
+                      title="1-based row number containing column headers"
+                    >
+                      Header row:
+                      <input
+                        type="number"
+                        className="input mono"
+                        min={1}
+                        value={excelHeaderRow}
+                        disabled={inspecting}
+                        onChange={(e) => {
+                          const nextHdr = Math.max(1, Number(e.target.value) || 1);
+                          setExcelHeaderRow(nextHdr);
+                          runInspect(profile.file_path, excelSheet, nextHdr);
+                        }}
+                        style={{
+                          width: 52,
+                          height: 28,
+                          padding: "2px 6px",
+                          fontSize: 12,
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
                 <button
                   className="btn btn-sm"
-                  onClick={() => runInspect(profile.file_path)}
+                  onClick={() =>
+                    excelSheets.length > 0
+                      ? runInspect(profile.file_path, excelSheet, excelHeaderRow)
+                      : runInspect(profile.file_path)
+                  }
                   disabled={inspecting}
                 >
                   <RefreshCw size={14} />
@@ -524,6 +625,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                 >
                   <Download size={14} />
                   Export CSV
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleExport("xlsx")}
+                >
+                  <Download size={14} />
+                  Export Excel
                 </button>
               </>
             )}
@@ -563,7 +671,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                       ? "-- Pick or search a CSV to inspect --"
                       : folderPath
                         ? "No CSV files found in working folder"
-                        : "Select a working folder or click Browse Any CSV"
+                        : "Select a working folder or click Browse CSV / Excel"
                   }
                   searchPlaceholder="Type to search CSV file name..."
                 />
@@ -575,17 +683,21 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                 disabled={inspecting}
               >
                 <FolderOpen size={15} />
-                Browse Any CSV…
+                Browse CSV / Excel…
               </button>
 
               {selectedPath && (
                 <button
                   className="btn btn-primary"
-                  onClick={() => runInspect(selectedPath)}
+                  onClick={() =>
+                    isExcelPath(selectedPath)
+                      ? runInspect(selectedPath, excelSheet, excelHeaderRow)
+                      : runInspect(selectedPath)
+                  }
                   disabled={inspecting}
                 >
                   <FileSearch size={15} />
-                  {inspecting ? "Inspecting…" : "Inspect CSV"}
+                  {inspecting ? "Inspecting…" : "Inspect File"}
                 </button>
               )}
             </div>
@@ -1036,6 +1148,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                         >
                           <Download size={13} />
                           Export CSV
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => handleExportSql("xlsx")}
+                        >
+                          <Download size={13} />
+                          Export Excel
                         </button>
                       </div>
                     </div>

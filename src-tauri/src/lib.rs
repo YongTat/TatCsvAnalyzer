@@ -12,10 +12,11 @@ use engine::{
     cache_csv_to_parquet_impl, check_csv_duplicates_impl, cleanup_old_cache_files_impl,
     concat_matching_csvs_impl, execute_join_pipeline_with_folder_impl, export_result_impl,
     get_filtered_result_page_impl, get_result_chart_data_impl, get_result_multi_pivot_data_impl,
-    get_result_page_impl, get_result_pivot_data_impl, inspect_single_csv_impl,
-    run_explorer_sql_impl, ChartSeriesPayload, ConcatCsvResultPayload, DuplicateCheckPayload,
-    MultiPivotPayload, PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage,
-    SingleCsvProfilePayload, SqlQueryResultPayload,
+    get_result_page_impl, get_result_pivot_data_impl, inspect_excel_sheet_impl,
+    inspect_single_csv_impl, list_excel_sheets_impl, run_explorer_sql_impl, ChartSeriesPayload,
+    ConcatCsvResultPayload, DuplicateCheckPayload, MultiPivotPayload, PipelineRunSummary,
+    PivotDataPayload, PivotQueryRequest, PreviewPage, SingleCsvProfilePayload,
+    SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -394,6 +395,26 @@ async fn import_config_json(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn list_excel_sheets(excel_path: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_excel_sheets_impl(&excel_path))
+        .await
+        .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn inspect_excel_sheet(
+    excel_path: String,
+    sheet_name: Option<String>,
+    header_row: usize,
+) -> Result<SingleCsvProfilePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_excel_sheet_impl(&excel_path, sheet_name.as_deref(), header_row)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -422,6 +443,8 @@ pub fn run() {
             get_result_pivot_data,
             get_result_multi_pivot_data,
             inspect_single_csv,
+            list_excel_sheets,
+            inspect_excel_sheet,
             check_csv_duplicates,
             run_explorer_sql,
             concat_matching_csvs,

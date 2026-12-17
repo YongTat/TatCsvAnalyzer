@@ -597,6 +597,85 @@ pub fn export_result_impl(
                 .finish(&mut df)
                 .map_err(|e| format!("Failed writing CSV {}: {}", dest.display(), e))?;
         }
+        "xlsx" | "excel" => {
+            let df = LazyFrame::scan_parquet(&src_path, ScanArgsParquet::default())
+                .map_err(|e| format!("Failed scanning result parquet: {}", e))?
+                .collect()
+                .map_err(|e| format!("Failed collecting result for Excel export: {}", e))?;
+            if df.height() > 1_048_575 {
+                return Err(format!(
+                    "Result has {} rows, which exceeds Excel's 1,048,576-row limit. Export to CSV or Parquet instead.",
+                    df.height()
+                ));
+            }
+            let mut workbook = rust_xlsxwriter::Workbook::new();
+            let worksheet = workbook.add_worksheet();
+            let header_fmt = rust_xlsxwriter::Format::new().set_bold();
+
+            let cols = df.get_columns();
+            for (c_idx, col_s) in cols.iter().enumerate() {
+                worksheet
+                    .write_string_with_format(0, c_idx as u16, col_s.name().as_str(), &header_fmt)
+                    .map_err(|e| format!("Failed writing Excel header: {}", e))?;
+            }
+
+            let row_count = df.height();
+            for r_idx in 0..row_count {
+                let excel_row = (r_idx + 1) as u32;
+                for (c_idx, col_s) in cols.iter().enumerate() {
+                    let excel_col = c_idx as u16;
+                    if let Ok(val) = col_s.get(r_idx) {
+                        match val {
+                            AnyValue::Null => {}
+                            AnyValue::Boolean(b) => {
+                                let _ = worksheet.write_boolean(excel_row, excel_col, b);
+                            }
+                            AnyValue::Int8(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::Int16(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::Int32(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::Int64(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::UInt8(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::UInt16(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::UInt32(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::UInt64(n) => {
+                                let _ = worksheet.write_number(excel_row, excel_col, n as f64);
+                            }
+                            AnyValue::Float32(f) if f.is_finite() => {
+                                let _ = worksheet.write_number(excel_row, excel_col, f as f64);
+                            }
+                            AnyValue::Float64(f) if f.is_finite() => {
+                                let _ = worksheet.write_number(excel_row, excel_col, f);
+                            }
+                            other => {
+                                let _ = worksheet.write_string(
+                                    excel_row,
+                                    excel_col,
+                                    any_value_to_clean_string(other),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            workbook
+                .save(dest)
+                .map_err(|e| format!("Failed writing Excel {}: {}", dest.display(), e))?;
+        }
         other => return Err(format!("Unsupported export format '{}'", other)),
     }
 
@@ -2895,6 +2974,308 @@ pub fn concat_matching_csvs_impl(
         per_file_rows,
     })
 }
+
+/// Lists all worksheet names in an Excel/ODS workbook (`.xlsx`, `.xls`, `.xlsb`, `.ods`).
+pub fn list_excel_sheets_impl(excel_path: &str) -> Result<Vec<String>, String> {
+    use calamine::Reader;
+    let src = Path::new(excel_path);
+    if !src.is_file() {
+        return Err(format!("Excel file does not exist: {}", excel_path));
+    }
+    let workbook = calamine::open_workbook_auto(src)
+        .map_err(|e| format!("Failed opening Excel workbook '{}': {}", excel_path, e))?;
+    Ok(workbook.sheet_names().to_vec())
+}
+
+fn excel_cell_to_string(cell: &calamine::Data) -> Option<String> {
+    match cell {
+        calamine::Data::Empty => None,
+        calamine::Data::String(s) => {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+        calamine::Data::Int(i) => Some(i.to_string()),
+        calamine::Data::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                Some(format!("{}", *f as i64))
+            } else {
+                Some(f.to_string())
+            }
+        }
+        calamine::Data::Bool(b) => Some(b.to_string()),
+        calamine::Data::DateTime(dt) => Some(dt.to_string()),
+        calamine::Data::DateTimeIso(s) => Some(s.clone()),
+        calamine::Data::DurationIso(s) => Some(s.clone()),
+        calamine::Data::Error(e) => Some(format!("#{:?}", e)),
+    }
+}
+
+/// Loads a worksheet from an Excel/ODS workbook into a cached Parquet result and returns
+/// the same `SingleCsvProfilePayload` used by CSV Explorer (preview, filter, duplicates,
+/// pivot charts, and Polars SQL all work seamlessly).
+pub fn inspect_excel_sheet_impl(
+    excel_path: &str,
+    sheet_name: Option<&str>,
+    header_row: usize,
+) -> Result<SingleCsvProfilePayload, String> {
+    use calamine::Reader;
+    let start = std::time::Instant::now();
+    let src = Path::new(excel_path);
+    if !src.is_file() {
+        return Err(format!("Excel file does not exist: {}", excel_path));
+    }
+
+    let mut workbook = calamine::open_workbook_auto(src)
+        .map_err(|e| format!("Failed opening Excel workbook '{}': {}", excel_path, e))?;
+    let sheets = workbook.sheet_names().to_vec();
+    if sheets.is_empty() {
+        return Err(format!("Excel workbook '{}' contains no sheets.", excel_path));
+    }
+
+    let target_sheet = sheet_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| sheets[0].clone());
+
+    let range = workbook
+        .worksheet_range(&target_sheet)
+        .map_err(|e| format!("Failed reading sheet '{}' from '{}': {}", target_sheet, excel_path, e))?;
+
+    let all_rows: Vec<&[calamine::Data]> = range.rows().collect();
+    if all_rows.is_empty() {
+        return Err(format!("Sheet '{}' is empty.", target_sheet));
+    }
+
+    let hdr_idx = header_row.saturating_sub(1);
+    if hdr_idx >= all_rows.len() {
+        return Err(format!(
+            "Header row {} exceeds sheet '{}' row count ({}).",
+            header_row,
+            target_sheet,
+            all_rows.len()
+        ));
+    }
+
+    let header_cells = all_rows[hdr_idx];
+    let col_count = header_cells.len();
+    if col_count == 0 {
+        return Err(format!("Sheet '{}' has no columns at row {}.", target_sheet, header_row));
+    }
+
+    // Build unique, non-empty column names
+    let mut col_names: Vec<String> = Vec::with_capacity(col_count);
+    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    for (idx, cell) in header_cells.iter().enumerate() {
+        let base = excel_cell_to_string(cell)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Column_{}", idx + 1));
+        let count = seen_names.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            col_names.push(base);
+        } else {
+            col_names.push(format!("{}_{}", base, *count));
+        }
+    }
+
+    let data_rows = &all_rows[(hdr_idx + 1)..];
+    let row_count = data_rows.len();
+
+    // Build typed Polars Series per column (Int64 / Float64 if purely numeric, otherwise String)
+    let mut series_vec: Vec<Column> = Vec::with_capacity(col_count);
+    for (c_idx, col_name) in col_names.iter().enumerate() {
+        let mut all_int = true;
+        let mut all_num = true;
+        let mut has_any = false;
+
+        for row in data_rows {
+            if let Some(cell) = row.get(c_idx) {
+                match cell {
+                    calamine::Data::Empty => {}
+                    calamine::Data::Int(_) => {
+                        has_any = true;
+                    }
+                    calamine::Data::Float(f) if f.is_finite() => {
+                        has_any = true;
+                        if f.fract() != 0.0 || f.abs() >= 9_007_199_254_740_992.0 {
+                            all_int = false;
+                        }
+                    }
+                    calamine::Data::String(s) if s.trim().is_empty() => {}
+                    _ => {
+                        has_any = true;
+                        all_int = false;
+                        all_num = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let s: Series = if has_any && all_int {
+            let vals: Vec<Option<i64>> = data_rows
+                .iter()
+                .map(|row| match row.get(c_idx) {
+                    Some(calamine::Data::Int(i)) => Some(*i),
+                    Some(calamine::Data::Float(f)) if f.is_finite() => Some(*f as i64),
+                    _ => None,
+                })
+                .collect();
+            Series::new(col_name.as_str().into(), vals)
+        } else if has_any && all_num {
+            let vals: Vec<Option<f64>> = data_rows
+                .iter()
+                .map(|row| match row.get(c_idx) {
+                    Some(calamine::Data::Int(i)) => Some(*i as f64),
+                    Some(calamine::Data::Float(f)) if f.is_finite() => Some(*f),
+                    _ => None,
+                })
+                .collect();
+            Series::new(col_name.as_str().into(), vals)
+        } else {
+            let vals: Vec<Option<String>> = data_rows
+                .iter()
+                .map(|row| row.get(c_idx).and_then(excel_cell_to_string))
+                .collect();
+            Series::new(col_name.as_str().into(), vals)
+        };
+        series_vec.push(s.into());
+    }
+
+    let mut df = DataFrame::new(series_vec)
+        .map_err(|e| format!("Failed building DataFrame from Excel sheet '{}': {}", target_sheet, e))?;
+
+    let file_name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| excel_path.to_string());
+    let file_stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "excel".to_string());
+
+    let out_dir = results_dir()?;
+    let result_id = next_result_id(&format!("excel_{}_{}", file_stem, target_sheet));
+    let parquet_path = out_dir.join(format!("{result_id}.parquet"));
+    let file = File::create(&parquet_path).map_err(|e| {
+        format!(
+            "Failed creating explorer parquet {}: {}",
+            parquet_path.display(),
+            e
+        )
+    })?;
+    ParquetWriter::new(file)
+        .finish(&mut df)
+        .map_err(|e| format!("Failed writing explorer parquet: {}", e))?;
+
+    if let Ok(mut guard) = result_registry().lock() {
+        guard.insert(result_id.clone(), parquet_path);
+    }
+
+    let columns: Vec<String> = df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut minmax_exprs: Vec<Expr> = Vec::with_capacity(columns.len() * 2);
+    for (idx, c) in columns.iter().enumerate() {
+        minmax_exprs.push(col(c).min().cast(DataType::String).alias(&format!("__min_{idx}")));
+        minmax_exprs.push(col(c).max().cast(DataType::String).alias(&format!("__max_{idx}")));
+    }
+    let minmax_df = if !columns.is_empty() && row_count > 0 {
+        df.clone().lazy().select(minmax_exprs).collect().ok()
+    } else {
+        None
+    };
+
+    let mut profiles = Vec::with_capacity(columns.len());
+    for (idx, col_s) in df.get_columns().iter().enumerate() {
+        let name = col_s.name().to_string();
+        let dtype = format!("{}", col_s.dtype());
+        let null_count = col_s.null_count();
+        let blank_count = if matches!(col_s.dtype(), DataType::String) {
+            col_s
+                .str()
+                .map(|ca| {
+                    ca.into_iter()
+                        .filter(|opt| matches!(opt, Some(s) if s.trim().is_empty()))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let non_empty_count = row_count.saturating_sub(null_count + blank_count);
+        let raw_unique = col_s.n_unique().unwrap_or(0);
+        let unique_non_null = if null_count > 0 {
+            raw_unique.saturating_sub(1)
+        } else {
+            raw_unique
+        };
+        let non_null_count = row_count.saturating_sub(null_count);
+        let duplicate_count = non_null_count.saturating_sub(unique_non_null);
+
+        let mut sample_values: Vec<String> = Vec::new();
+        let mut seen_samples: HashSet<String> = HashSet::new();
+        let scan_cap = row_count.min(5000);
+        for r in 0..scan_cap {
+            if let Ok(av) = col_s.get(r) {
+                let s = any_value_to_clean_string(av);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen_samples.insert(trimmed.to_string()) {
+                    sample_values.push(trimmed.to_string());
+                    if sample_values.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let min_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__min_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+        let max_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__max_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+
+        profiles.push(ColumnProfile {
+            name,
+            dtype,
+            null_count,
+            blank_count,
+            non_empty_count,
+            unique_count: unique_non_null,
+            duplicate_count,
+            min_value,
+            max_value,
+            sample_values,
+        });
+    }
+
+    Ok(SingleCsvProfilePayload {
+        result_id,
+        file_name: format!("{} [{}]", file_name, target_sheet),
+        file_path: excel_path.to_string(),
+        row_count,
+        column_count: columns.len(),
+        duration_ms: start.elapsed().as_millis(),
+        columns,
+        profiles,
+    })
+}
+
 
 
 
