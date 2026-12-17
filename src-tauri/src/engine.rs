@@ -2424,5 +2424,317 @@ pub fn cleanup_old_cache_files_impl(max_age_secs: u64) -> Result<usize, String> 
     Ok(cleanup_old_cache_files_in_dir(&cache_dir, max_age_secs))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcatFileRowCount {
+    pub file_name: String,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcatCsvResultPayload {
+    pub profile: SingleCsvProfilePayload,
+    pub file_count: usize,
+    pub per_file_rows: Vec<ConcatFileRowCount>,
+}
+
+/// Vertically combines (UNION ALL) multiple CSV files into a single dataset when all files
+/// have matching columns (optionally case-insensitive and independent of column order).
+/// Returns a full `SingleCsvProfilePayload` so the combined result opens directly in CSV Explorer
+/// with Data Preview, Pivot Chart, SQL Query, Column Profile, and Export CSV.
+pub fn concat_matching_csvs_impl(
+    csv_paths: &[String],
+    add_source_column: bool,
+    ignore_case: bool,
+) -> Result<ConcatCsvResultPayload, String> {
+    let start = std::time::Instant::now();
+    if csv_paths.len() < 2 {
+        return Err("Select at least 2 CSV files to combine.".to_string());
+    }
+
+    for p in csv_paths {
+        if !Path::new(p).is_file() {
+            return Err(format!("CSV file does not exist: {}", p));
+        }
+    }
+
+    // 1. Read and validate headers of all selected CSVs against the first file
+    let first_path = Path::new(&csv_paths[0]);
+    let first_name = first_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| csv_paths[0].clone());
+
+    let mut first_lf = LazyCsvReader::new(first_path)
+        .with_has_header(true)
+        .with_infer_schema_length(Some(1000))
+        .finish()
+        .map_err(|e| format!("Failed to scan CSV '{}': {}", first_name, e))?;
+    let first_schema = first_lf
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema of '{}': {}", first_name, e))?;
+    let canonical_cols: Vec<String> = first_schema.iter_names().map(|s| s.to_string()).collect();
+    if canonical_cols.is_empty() {
+        return Err(format!("CSV '{}' has no columns.", first_name));
+    }
+
+    let norm_key = |s: &str| -> String {
+        if ignore_case {
+            s.trim().to_ascii_lowercase()
+        } else {
+            s.trim().to_string()
+        }
+    };
+    let canonical_norm_set: HashSet<String> =
+        canonical_cols.iter().map(|c| norm_key(c)).collect();
+
+    let mut aligned_lfs: Vec<LazyFrame> = Vec::with_capacity(csv_paths.len());
+    let mut per_file_rows: Vec<ConcatFileRowCount> = Vec::with_capacity(csv_paths.len());
+
+    for raw_path in csv_paths {
+        let p = Path::new(raw_path);
+        let fname = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| raw_path.clone());
+
+        let mut lf = LazyCsvReader::new(p)
+            .with_has_header(true)
+            .with_infer_schema_length(Some(1000))
+            .finish()
+            .map_err(|e| format!("Failed to scan CSV '{}': {}", fname, e))?;
+        let schema = lf
+            .collect_schema()
+            .map_err(|e| format!("Failed reading schema of '{}': {}", fname, e))?;
+        let file_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+
+        let mut file_col_by_norm: HashMap<String, String> = HashMap::new();
+        for c in &file_cols {
+            file_col_by_norm.insert(norm_key(c), c.clone());
+        }
+
+        let missing: Vec<String> = canonical_cols
+            .iter()
+            .filter(|c| !file_col_by_norm.contains_key(&norm_key(c)))
+            .cloned()
+            .collect();
+        let extra: Vec<String> = file_cols
+            .iter()
+            .filter(|c| !canonical_norm_set.contains(&norm_key(c)))
+            .cloned()
+            .collect();
+
+        if !missing.is_empty() || !extra.is_empty() {
+            let mut details = Vec::new();
+            if !missing.is_empty() {
+                details.push(format!("missing: [{}]", missing.join(", ")));
+            }
+            if !extra.is_empty() {
+                details.push(format!("extra: [{}]", extra.join(", ")));
+            }
+            return Err(format!(
+                "Column mismatch in '{}' vs '{}' ({}). All files must have matching columns.",
+                fname,
+                first_name,
+                details.join("; ")
+            ));
+        }
+
+        // Count rows for this file
+        let cnt_df = lf
+            .clone()
+            .select([len().alias("__cnt")])
+            .collect()
+            .map_err(|e| format!("Failed counting rows in '{}': {}", fname, e))?;
+        let f_rows = cnt_df
+            .column("__cnt")
+            .ok()
+            .and_then(|c| c.get(0).ok())
+            .and_then(|v| match v {
+                AnyValue::UInt32(n) => Some(n as usize),
+                AnyValue::UInt64(n) => Some(n as usize),
+                AnyValue::Int64(n) => Some(n as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        per_file_rows.push(ConcatFileRowCount {
+            file_name: fname.clone(),
+            row_count: f_rows,
+        });
+
+        // Reorder and rename columns to canonical first-file order/casing
+        let mut select_exprs: Vec<Expr> = Vec::with_capacity(canonical_cols.len() + 1);
+        if add_source_column {
+            select_exprs.push(lit(fname.clone()).alias("__source_file"));
+        }
+        for canon in &canonical_cols {
+            let actual = file_col_by_norm
+                .get(&norm_key(canon))
+                .cloned()
+                .unwrap_or_else(|| canon.clone());
+            if actual == *canon {
+                select_exprs.push(col(&actual));
+            } else {
+                select_exprs.push(col(&actual).alias(canon));
+            }
+        }
+        aligned_lfs.push(lf.select(select_exprs));
+    }
+
+    let mut combined_df = concat(
+        aligned_lfs,
+        UnionArgs {
+            parallel: true,
+            rechunk: true,
+            to_supertypes: true,
+            diagonal: false,
+            from_partitioned_ds: false,
+            maintain_order: true,
+        },
+    )
+    .map_err(|e| format!("Failed combining CSVs: {}", e))?
+    .collect()
+    .map_err(|e| format!("Failed collecting combined CSVs: {}", e))?;
+
+    let out_dir = results_dir()?;
+    let result_id = next_result_id("combined_csv");
+    let parquet_path = out_dir.join(format!("{result_id}.parquet"));
+    let file = File::create(&parquet_path).map_err(|e| {
+        format!(
+            "Failed creating combined parquet {}: {}",
+            parquet_path.display(),
+            e
+        )
+    })?;
+    ParquetWriter::new(file)
+        .finish(&mut combined_df)
+        .map_err(|e| format!("Failed writing combined parquet: {}", e))?;
+
+    if let Ok(mut guard) = result_registry().lock() {
+        guard.insert(result_id.clone(), parquet_path);
+    }
+
+    // Compute per-column profile for the combined DataFrame
+    let row_count = combined_df.height();
+    let columns: Vec<String> = combined_df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut minmax_exprs: Vec<Expr> = Vec::with_capacity(columns.len() * 2);
+    for (idx, c) in columns.iter().enumerate() {
+        minmax_exprs.push(
+            col(c)
+                .min()
+                .cast(DataType::String)
+                .alias(&format!("__min_{idx}")),
+        );
+        minmax_exprs.push(
+            col(c)
+                .max()
+                .cast(DataType::String)
+                .alias(&format!("__max_{idx}")),
+        );
+    }
+    let minmax_df = if !columns.is_empty() && row_count > 0 {
+        combined_df.clone().lazy().select(minmax_exprs).collect().ok()
+    } else {
+        None
+    };
+
+    let mut profiles = Vec::with_capacity(columns.len());
+    for (idx, col_s) in combined_df.get_columns().iter().enumerate() {
+        let name = col_s.name().to_string();
+        let dtype = format!("{}", col_s.dtype());
+        let null_count = col_s.null_count();
+        let blank_count = if matches!(col_s.dtype(), DataType::String) {
+            col_s
+                .str()
+                .map(|ca| {
+                    ca.into_iter()
+                        .filter(|opt| matches!(opt, Some(s) if s.trim().is_empty()))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let non_empty_count = row_count.saturating_sub(null_count + blank_count);
+        let raw_unique = col_s.n_unique().unwrap_or(0);
+        let unique_non_null = if null_count > 0 {
+            raw_unique.saturating_sub(1)
+        } else {
+            raw_unique
+        };
+        let non_null_count = row_count.saturating_sub(null_count);
+        let duplicate_count = non_null_count.saturating_sub(unique_non_null);
+
+        let mut sample_values: Vec<String> = Vec::new();
+        let mut seen_samples: HashSet<String> = HashSet::new();
+        let scan_cap = row_count.min(5000);
+        for r in 0..scan_cap {
+            if let Ok(av) = col_s.get(r) {
+                let s = any_value_to_clean_string(av);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen_samples.insert(trimmed.to_string()) {
+                    sample_values.push(trimmed.to_string());
+                    if sample_values.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let min_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__min_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+        let max_value = minmax_df
+            .as_ref()
+            .and_then(|m| m.column(&format!("__max_{idx}")).ok())
+            .and_then(|c| c.get(0).ok())
+            .map(any_value_to_clean_string)
+            .filter(|s| !s.is_empty());
+
+        profiles.push(ColumnProfile {
+            name,
+            dtype,
+            null_count,
+            blank_count,
+            non_empty_count,
+            unique_count: unique_non_null,
+            duplicate_count,
+            min_value,
+            max_value,
+            sample_values,
+        });
+    }
+
+    let combined_label = format!("Combined ({} CSVs)", csv_paths.len());
+    let summary_desc = per_file_rows
+        .iter()
+        .map(|f| format!("{} ({})", f.file_name, f.row_count))
+        .collect::<Vec<_>>()
+        .join(" + ");
+
+    Ok(ConcatCsvResultPayload {
+        profile: SingleCsvProfilePayload {
+            result_id,
+            file_name: combined_label,
+            file_path: summary_desc,
+            row_count,
+            column_count: columns.len(),
+            duration_ms: start.elapsed().as_millis(),
+            columns,
+            profiles,
+        },
+        file_count: csv_paths.len(),
+        per_file_rows,
+    })
+}
+
+
 
 

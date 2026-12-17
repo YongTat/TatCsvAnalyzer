@@ -267,4 +267,15 @@ export interface SqlQueryResultPayload {
   registered_tables: string[];
 }
 
+export interface ConcatFileRowCount {
+  file_name: string;
+  row_count: number;
+}
+
+export interface ConcatCsvResultPayload {
+  profile: SingleCsvProfilePayload;
+  file_count: number;
+  per_file_rows: ConcatFileRowCount[];
+}
+
 export type ActiveTab = "precheck" | "explorer" | "runner" | "editor" | "generator";

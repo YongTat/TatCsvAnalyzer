@@ -11,6 +11,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   XCircle,
 } from "lucide-react";
 import {
@@ -34,6 +35,7 @@ interface FileSetsAndPrecheckProps {
   onRunPrecheck: () => Promise<void>;
   onCheckChanges: () => Promise<void>;
   onOpenPrompt: () => void;
+  onOpenFileSetEditor: () => void;
   onOpenInExplorer: (req: ExplorerSqlLaunchRequest) => void;
 }
 
@@ -212,6 +214,7 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   onRunPrecheck,
   onCheckChanges,
   onOpenPrompt,
+  onOpenFileSetEditor,
   onOpenInExplorer,
 }) => {
   const [failedOnly, setFailedOnly] = useState(false);
@@ -454,6 +457,14 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
           </div>
 
           <div className="row-flex">
+            <button
+              className="btn btn-sm"
+              onClick={onOpenFileSetEditor}
+              title="Create, edit, or delete File Sets and their CSV slots"
+            >
+              <SlidersHorizontal size={14} />
+              Edit File Sets
+            </button>
             <button className="btn btn-sm" onClick={onOpenPrompt}>
               <FolderSync size={14} />
               Change File Set / Folder

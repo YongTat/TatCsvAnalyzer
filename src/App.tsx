@@ -14,6 +14,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { FileSetEditorModal } from "./components/FileSetEditorModal";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
 import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
@@ -86,6 +87,7 @@ export const App: React.FC = () => {
   const [session, setSession] = useState<SessionContext>(loadSavedSession);
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
+  const [fileSetEditorOpen, setFileSetEditorOpen] = useState<boolean>(false);
   const [explorerLaunch, setExplorerLaunch] =
     useState<ExplorerSqlLaunchRequest | null>(null);
   const [generatorSqlSeed, setGeneratorSqlSeed] = useState<{
@@ -452,6 +454,7 @@ export const App: React.FC = () => {
             onRunPrecheck={handleRunPrecheck}
             onCheckChanges={checkPrecheckStaleness}
             onOpenPrompt={() => setPromptOpen(true)}
+            onOpenFileSetEditor={() => setFileSetEditorOpen(true)}
             onOpenInExplorer={(req) => {
               setExplorerLaunch(req);
               setActiveTab("explorer");
@@ -518,6 +521,15 @@ export const App: React.FC = () => {
           setPromptOpen(false);
         }}
         onClose={() => setPromptOpen(false)}
+      />
+
+      <FileSetEditorModal
+        isOpen={fileSetEditorOpen}
+        workspace={workspace}
+        activeFileSet={session.active_file_set}
+        folderCsvs={folderCsvs}
+        onConfigReload={loadConfig}
+        onClose={() => setFileSetEditorOpen(false)}
       />
     </div>
   );

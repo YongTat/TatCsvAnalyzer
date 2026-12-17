@@ -1134,6 +1134,92 @@ fn test_explorer_sql_case_insensitive_columns_and_tables() {
     assert_eq!(page.rows[0][0], "E2");
 }
 
+#[test]
+fn test_concat_matching_csvs_reordered_and_mismatch_error() {
+    let tmp = tempdir().unwrap();
+    let f1 = tmp.path().join("day1.csv");
+    let f2 = tmp.path().join("day2.csv");
+    let f_bad = tmp.path().join("other.csv");
+
+    fs::write(&f1, "EQPT_ID,QTY,STATUS\nE1,10,OK\nE2,20,OK\n").unwrap();
+    // Same columns, different order & lowercase headers
+    fs::write(&f2, "status,eqpt_id,qty\nWARN,E3,30\n").unwrap();
+    fs::write(&f_bad, "EQPT_ID,EXTRA_COL\nE9,99\n").unwrap();
+
+    // 1. Matching CSVs combine cleanly with __source_file column
+    let combined = tat_csv_analyser_lib::engine::concat_matching_csvs_impl(
+        &[
+            f1.to_string_lossy().to_string(),
+            f2.to_string_lossy().to_string(),
+        ],
+        true,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(combined.file_count, 2);
+    assert_eq!(combined.profile.row_count, 3);
+    assert_eq!(
+        combined.profile.columns,
+        vec!["__source_file", "EQPT_ID", "QTY", "STATUS"]
+    );
+    assert_eq!(combined.per_file_rows[0].row_count, 2);
+    assert_eq!(combined.per_file_rows[1].row_count, 1);
+
+    let page =
+        tat_csv_analyser_lib::engine::get_result_page_impl(&combined.profile.result_id, 0, 10)
+            .unwrap();
+    assert_eq!(page.rows[2], vec!["day2.csv", "E3", "30", "WARN"]);
+
+    // 2. Mismatched columns fail with clear missing/extra details
+    let err = tat_csv_analyser_lib::engine::concat_matching_csvs_impl(
+        &[
+            f1.to_string_lossy().to_string(),
+            f_bad.to_string_lossy().to_string(),
+        ],
+        false,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("Column mismatch"));
+    assert!(err.contains("EXTRA_COL"));
+}
+
+#[test]
+fn test_delete_file_set_impl() {
+    let tmp = tempdir().unwrap();
+    write_starter_config(tmp.path());
+
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        "temp_tbl".to_string(),
+        tat_csv_analyser_lib::config::SlotSpec {
+            required_columns: vec!["id".to_string()],
+        },
+    );
+    tat_csv_analyser_lib::config::upsert_file_set_impl(
+        tmp.path().to_str(),
+        "TempSet",
+        "Temporary file set",
+        slots,
+    )
+    .unwrap();
+
+    let loaded =
+        tat_csv_analyser_lib::config::load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    assert!(loaded.file_sets.file_sets.contains_key("TempSet"));
+
+    let deleted =
+        tat_csv_analyser_lib::config::delete_file_set_impl(tmp.path().to_str(), "TempSet").unwrap();
+    assert!(deleted);
+
+    let after =
+        tat_csv_analyser_lib::config::load_workspace_config_from_dir(tmp.path().to_str()).unwrap();
+    assert!(!after.file_sets.file_sets.contains_key("TempSet"));
+}
+
+
+
 
 
 

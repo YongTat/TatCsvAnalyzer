@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { FileSpreadsheet, Plus, X } from "lucide-react";
-import { ExplorerSqlLaunchRequest, FolderCsvEntry } from "../types";
+import { FileSpreadsheet, Layers, Plus, X } from "lucide-react";
+import { CombineCsvModal } from "../components/CombineCsvModal";
+import {
+  ConcatCsvResultPayload,
+  ExplorerSqlLaunchRequest,
+  FolderCsvEntry,
+  SingleCsvProfilePayload,
+} from "../types";
 import { CsvExplorer } from "./CsvExplorer";
 
 interface CsvExplorerTabsProps {
@@ -15,6 +21,7 @@ interface ExplorerTabEntry {
   title: string;
   loaded: boolean;
   launchRequest: ExplorerSqlLaunchRequest | null;
+  initialProfile: SingleCsvProfilePayload | null;
 }
 
 export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
@@ -32,9 +39,11 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
       title: "New CSV Tab",
       loaded: false,
       launchRequest: null,
+      initialProfile: null,
     },
   ]);
   const [activeTabId, setActiveTabId] = useState<string>("csv-tab-1");
+  const [combineOpen, setCombineOpen] = useState<boolean>(false);
 
   const createNewTab = (initialLaunch: ExplorerSqlLaunchRequest | null = null) => {
     const id = `csv-tab-${nextIdRef.current++}`;
@@ -43,16 +52,47 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
       title: initialLaunch?.title || "New CSV Tab",
       loaded: Boolean(initialLaunch),
       launchRequest: initialLaunch,
+      initialProfile: null,
     };
     setTabs((prev) => [...prev, entry]);
     setActiveTabId(id);
+  };
+
+  const handleCombinedResult = (result: ConcatCsvResultPayload) => {
+    setTabs((prev) => {
+      const emptyTab = prev.find((t) => !t.loaded);
+      if (emptyTab) {
+        setActiveTabId(emptyTab.id);
+        return prev.map((t) =>
+          t.id === emptyTab.id
+            ? {
+                ...t,
+                title: result.profile.file_name,
+                loaded: true,
+                initialProfile: result.profile,
+              }
+            : t
+        );
+      }
+      const id = `csv-tab-${nextIdRef.current++}`;
+      setActiveTabId(id);
+      return [
+        ...prev,
+        {
+          id,
+          title: result.profile.file_name,
+          loaded: true,
+          launchRequest: null,
+          initialProfile: result.profile,
+        },
+      ];
+    });
   };
 
   const closeTab = (tabId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setTabs((prev) => {
       if (prev.length <= 1) {
-        // Reset the single remaining tab to a fresh blank tab
         const freshId = `csv-tab-${nextIdRef.current++}`;
         setActiveTabId(freshId);
         return [
@@ -61,6 +101,7 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
             title: "New CSV Tab",
             loaded: false,
             launchRequest: null,
+            initialProfile: null,
           },
         ];
       }
@@ -113,6 +154,7 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
           title: launchRequest.title || "SQL Check",
           loaded: true,
           launchRequest,
+          initialProfile: null,
         },
       ];
     });
@@ -209,6 +251,23 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
           <Plus size={13} />
           New Tab
         </button>
+
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => setCombineOpen(true)}
+          style={{
+            flexShrink: 0,
+            fontSize: 11,
+            padding: "5px 10px",
+            borderColor: "rgba(56, 189, 248, 0.45)",
+            color: "#38bdf8",
+          }}
+          title="Append 2 or more CSV files with matching columns into one combined CSV"
+        >
+          <Layers size={13} />
+          Combine CSVs
+        </button>
       </div>
 
       {/* Keep every open CSV tab mounted so switching tabs is instant with zero reload */}
@@ -221,11 +280,19 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
             folderPath={folderPath}
             folderCsvs={folderCsvs}
             launchRequest={tab.launchRequest}
+            initialProfile={tab.initialProfile}
             onSaveAsRule={onSaveAsRule}
             onTitleChange={(title) => updateTabTitle(tab.id, title)}
           />
         </div>
       ))}
+
+      <CombineCsvModal
+        isOpen={combineOpen}
+        folderCsvs={folderCsvs}
+        onClose={() => setCombineOpen(false)}
+        onCombined={handleCombinedResult}
+      />
     </div>
   );
 };

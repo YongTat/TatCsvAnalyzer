@@ -31,6 +31,7 @@ interface RuleGeneratorProps {
 
 interface EditableSqlStep {
   name: string;
+  group: string;
   description: string;
   save_as: string;
   join_type: string;
@@ -71,6 +72,17 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     () => (workspace ? Object.keys(workspace.file_sets.file_sets) : []),
     [workspace]
   );
+  const existingGroups = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (workspace?.join_rules ?? [])
+            .map((r) => r.group?.trim() ?? "")
+            .filter((g) => g.length > 0)
+        )
+      ).sort(),
+    [workspace?.join_rules]
+  );
   const preferredFs = activeFileSet || fileSetNames[0] || "";
 
   const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -94,6 +106,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   const [steps, setSteps] = useState<EditableSqlStep[]>([
     {
       name: "",
+      group: "",
       description: "",
       save_as: "",
       join_type: "left",
@@ -204,6 +217,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
         const useFromOut = st.left_from_output.trim().length > 0;
         return {
           name: st.name.trim() || `new_join_rule_step${idx + 1}`,
+          group: st.group.trim() ? st.group.trim() : undefined,
           description: st.description.trim(),
           left: useFromOut
             ? {
@@ -272,6 +286,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
 
       const mapped: EditableSqlStep[] = chain.steps.map((draft) => ({
         name: draft.name,
+        group: "",
         description: draft.description,
         save_as: draft.save_as ?? "",
         join_type: draft.join_type,
@@ -639,13 +654,37 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
             </h3>
           </div>
 
-          <div className="grid-2" style={{ marginBottom: 10 }}>
+          <datalist id="generator-rule-groups">
+            {existingGroups.map((g) => (
+              <option key={g} value={g} />
+            ))}
+          </datalist>
+
+          <div className="grid-3" style={{ marginBottom: 10 }}>
             <div>
               <label className="field-label">Rule Name</label>
               <input
                 className="input mono"
                 value={currentStep.name}
                 onChange={(e) => updateCurrentStep({ name: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-label">Check Group (optional)</label>
+              <input
+                className="input"
+                list="generator-rule-groups"
+                value={currentStep.group}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  // Apply group to all steps in a multi-table chain so they stay grouped together
+                  if (isMultiStep) {
+                    setSteps((prev) => prev.map((st) => ({ ...st, group: val })));
+                  } else {
+                    updateCurrentStep({ group: val });
+                  }
+                }}
+                placeholder="e.g. Equipment Checks"
               />
             </div>
             <div>

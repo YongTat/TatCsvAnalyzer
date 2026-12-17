@@ -268,6 +268,55 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     }
   }, [rules]);
 
+  const [selectedForGroup, setSelectedForGroup] = useState<string[]>([]);
+  const [bulkGroupName, setBulkGroupName] = useState<string>("");
+
+  const toggleRuleForGroup = (ruleName: string) => {
+    setSelectedForGroup((prev) =>
+      prev.includes(ruleName)
+        ? prev.filter((n) => n !== ruleName)
+        : [...prev, ruleName]
+    );
+  };
+
+  const handleBulkAssignGroup = async (nextGroupRaw: string) => {
+    if (selectedForGroup.length === 0) return;
+    const trimmedGroup = nextGroupRaw.trim();
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const targetRules = rules.filter((r) => selectedForGroup.includes(r.name));
+      for (const r of targetRules) {
+        const updated: JoinRule = {
+          ...r,
+          group: trimmedGroup ? trimmedGroup : undefined,
+        };
+        await invoke("upsert_join_rule", {
+          configDir: workspace?.config_dir ?? null,
+          originalName: r.name,
+          ruleJson: updated,
+          targetFile: "join_rules.json",
+        });
+      }
+      if (originalName && selectedForGroup.includes(originalName)) {
+        setGroup(trimmedGroup);
+      }
+      await onConfigReload();
+      setStatusMsg(
+        trimmedGroup
+          ? `Assigned ${targetRules.length} rule(s) to group '${trimmedGroup}'.`
+          : `Cleared group on ${targetRules.length} rule(s).`
+      );
+      setSelectedForGroup([]);
+      setBulkGroupName("");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const filteredRules = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return rules;
@@ -275,6 +324,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
       (r) =>
         r.name.toLowerCase().includes(q) ||
         r.description.toLowerCase().includes(q) ||
+        (r.group ?? "").toLowerCase().includes(q) ||
         (r.save_as ?? "").toLowerCase().includes(q)
     );
   }, [rules, searchTerm]);
@@ -661,9 +711,70 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
             className="input"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Filter rules by name or output..."
+            placeholder="Filter rules by name, group, or output..."
           />
         </div>
+
+        {selectedForGroup.length > 0 && (
+          <div
+            style={{
+              padding: 10,
+              marginBottom: 10,
+              borderRadius: 8,
+              border: "1px solid var(--accent)",
+              background: "rgba(56, 189, 248, 0.08)",
+            }}
+          >
+            <div
+              className="row-flex"
+              style={{ justifyContent: "space-between", marginBottom: 6 }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                Group {selectedForGroup.length} selected rule(s)
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ fontSize: 11, padding: "2px 7px" }}
+                onClick={() => setSelectedForGroup([])}
+              >
+                Clear Selection
+              </button>
+            </div>
+            <div className="row-flex" style={{ gap: 6 }}>
+              <input
+                className="input"
+                list="editor-rule-groups"
+                style={{ flex: 1, fontSize: 12 }}
+                value={bulkGroupName}
+                onChange={(e) => setBulkGroupName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && bulkGroupName.trim()) {
+                    handleBulkAssignGroup(bulkGroupName);
+                  }
+                }}
+                placeholder="e.g. Equipment Checks"
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={saving || !bulkGroupName.trim()}
+                onClick={() => handleBulkAssignGroup(bulkGroupName)}
+              >
+                Assign
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={saving}
+                onClick={() => handleBulkAssignGroup("")}
+                title="Remove group from selected rules"
+              >
+                Ungroup
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="row-flex" style={{ marginBottom: 12, gap: 6 }}>
           <button
@@ -698,6 +809,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
           filteredRules.map((rule, idx) => {
             const isSelected =
               editorMode === "single" && originalName === rule.name;
+            const isCheckedForGroup = selectedForGroup.includes(rule.name);
             const isChained = Boolean(
               rule.left.from_output || rule.right.from_output
             );
@@ -731,14 +843,36 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
                   className="row-flex"
                   style={{ justifyContent: "space-between", marginBottom: 4 }}
                 >
-                  <span className="mono" style={{ fontWeight: 700 }}>
-                    {isChained ? "↳ " : ""}
-                    {idx + 1}. {rule.name}
+                  <span className="row-flex" style={{ gap: 7 }}>
+                    <input
+                      type="checkbox"
+                      checked={isCheckedForGroup}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleRuleForGroup(rule.name)}
+                      title="Select rule to assign a Check Group"
+                    />
+                    <span className="mono" style={{ fontWeight: 700 }}>
+                      {isChained ? "↳ " : ""}
+                      {idx + 1}. {rule.name}
+                    </span>
                   </span>
                   <span className="badge badge-ok">
                     {rule.join_type.toUpperCase()}
                   </span>
                 </div>
+                {rule.group && (
+                  <div style={{ marginBottom: 4 }}>
+                    <span
+                      className="chip"
+                      style={{
+                        border: "1px solid rgba(56, 189, 248, 0.45)",
+                        color: "#38bdf8",
+                      }}
+                    >
+                      Group: {rule.group}
+                    </span>
+                  </div>
+                )}
                 {rule.description && (
                   <div
                     className="muted"

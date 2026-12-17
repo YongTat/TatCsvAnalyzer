@@ -36,6 +36,7 @@ interface CsvExplorerProps {
   folderPath: string | null;
   folderCsvs: FolderCsvEntry[];
   launchRequest?: ExplorerSqlLaunchRequest | null;
+  initialProfile?: SingleCsvProfilePayload | null;
   onSaveAsRule?: (sql: string) => void;
   onTitleChange?: (title: string) => void;
 }
@@ -50,12 +51,17 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   folderPath,
   folderCsvs,
   launchRequest = null,
+  initialProfile = null,
   onSaveAsRule,
   onTitleChange,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>("");
-  const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(null);
-  const [pickerExpanded, setPickerExpanded] = useState<boolean>(true);
+  const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(
+    initialProfile
+  );
+  const [pickerExpanded, setPickerExpanded] = useState<boolean>(
+    !initialProfile
+  );
   const [inspecting, setInspecting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -167,6 +173,22 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     },
     [loadPage, pageLimit, onTitleChange]
   );
+
+  // Load page 0 automatically when opened with a pre-computed combined CSV profile
+  const initialLoadedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialProfile || initialLoadedRef.current === initialProfile.result_id) {
+      return;
+    }
+    initialLoadedRef.current = initialProfile.result_id;
+    setProfile(initialProfile);
+    setPickerExpanded(false);
+    loadPage(initialProfile.result_id, 0, pageLimit, {
+      col: "",
+      val: "",
+      nullsOnly: false,
+    });
+  }, [initialProfile, loadPage, pageLimit]);
 
   // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
   const lastLaunchIdRef = useRef<number | null>(null);

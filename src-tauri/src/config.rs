@@ -443,6 +443,35 @@ pub fn upsert_file_set_impl(
     Ok(())
 }
 
+/// Removes a named file set from `config/file_sets.json`.
+pub fn delete_file_set_impl(
+    config_dir: Option<&str>,
+    file_set_name: &str,
+) -> Result<bool, String> {
+    let trimmed = file_set_name.trim();
+    if trimmed.is_empty() {
+        return Err("File set name cannot be empty.".to_string());
+    }
+    let dir = resolve_config_dir(config_dir)?;
+    let path = dir.join("file_sets.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let mut cfg: FileSetsConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {}", path.display(), e))?;
+
+    let removed = cfg.file_sets.remove(trimmed).is_some();
+    if removed {
+        let serialized = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
+        fs::write(&path, format!("{serialized}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
+    }
+    Ok(removed)
+}
+
 /// Resolves a user-writable cache directory under OS app/local data
 /// (`%LOCALAPPDATA%/TatCsvAnalyser/cache` on Windows, `~/.local/share/TatCsvAnalyser/cache` on Linux).
 pub fn resolve_cache_dir() -> Result<PathBuf, String> {
