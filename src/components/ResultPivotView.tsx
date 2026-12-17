@@ -1,6 +1,19 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { BarChart3, Copy, Plus, RefreshCw, Table2, X } from "lucide-react";
+import {
+  BarChart3,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Table2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import {
   MultiPivotPayload,
   PivotFilterSpec,
@@ -65,6 +78,21 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   );
   const [maxRows, setMaxRows] = useState<number>(20);
   const [maxSeries, setMaxSeries] = useState<number>(8);
+
+  // Graph parameter & interactive zoom state
+  const [showChartParams, setShowChartParams] = useState<boolean>(false);
+  const [yMinInput, setYMinInput] = useState<string>("");
+  const [yMaxInput, setYMaxInput] = useState<string>("");
+  const [targetLineInput, setTargetLineInput] = useState<string>("");
+  const [chartHeight, setChartHeight] = useState<number>(350);
+  const [showValueLabels, setShowValueLabels] = useState<boolean>(false);
+  const [fullXLabels, setFullXLabels] = useState<boolean>(false);
+  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
+  const [dragSelection, setDragSelection] = useState<{
+    startX: number;
+    currentX: number;
+  } | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
 
   const [data, setData] = useState<MultiPivotPayload | null>(null);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
@@ -139,6 +167,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
       );
       setData(payload);
       setHiddenSeries(new Set());
+      setZoomRange(null);
+      setDragSelection(null);
     } catch (err) {
       setError(String(err));
       setData(null);
@@ -307,12 +337,73 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
     );
   }
 
-  // Compute chart y-axis scale for visible series
-  let yMax = 0;
-  let yMin = 0;
-  if (data && visibleSeriesIndices.length > 0) {
+  // Compute zoomed X-axis slice
+  const totalChartRows = data?.row_labels.length ?? 0;
+  const clampedStart =
+    zoomRange && totalChartRows > 0
+      ? Math.max(0, Math.min(zoomRange[0], totalChartRows - 1))
+      : 0;
+  const clampedEnd =
+    zoomRange && totalChartRows > 0
+      ? Math.max(clampedStart, Math.min(zoomRange[1], totalChartRows - 1))
+      : Math.max(0, totalChartRows - 1);
+  const visibleRowIndices: number[] = [];
+  if (totalChartRows > 0) {
+    for (let r = clampedStart; r <= clampedEnd; r++) {
+      visibleRowIndices.push(r);
+    }
+  }
+  const isZoomed =
+    totalChartRows > 0 &&
+    (clampedStart > 0 || clampedEnd < totalChartRows - 1);
+
+  const handleZoomIn = () => {
+    if (totalChartRows <= 2) return;
+    const span = clampedEnd - clampedStart + 1;
+    if (span <= 2) return;
+    const shrink = Math.max(1, Math.floor(span * 0.25));
+    const nextStart = Math.min(clampedEnd - 1, clampedStart + Math.floor(shrink / 2));
+    const nextEnd = Math.max(nextStart + 1, clampedEnd - Math.ceil(shrink / 2));
+    setZoomRange([nextStart, nextEnd]);
+  };
+
+  const handleZoomOut = () => {
+    if (!isZoomed || totalChartRows === 0) return;
+    const span = clampedEnd - clampedStart + 1;
+    const expand = Math.max(2, Math.ceil(span * 0.5));
+    const nextStart = Math.max(0, clampedStart - Math.floor(expand / 2));
+    const nextEnd = Math.min(totalChartRows - 1, clampedEnd + Math.ceil(expand / 2));
+    if (nextStart === 0 && nextEnd === totalChartRows - 1) {
+      setZoomRange(null);
+    } else {
+      setZoomRange([nextStart, nextEnd]);
+    }
+  };
+
+  const handlePan = (direction: -1 | 1) => {
+    if (!isZoomed || totalChartRows === 0) return;
+    const span = clampedEnd - clampedStart + 1;
+    const step = Math.max(1, Math.floor(span * 0.35)) * direction;
+    let nextStart = clampedStart + step;
+    let nextEnd = clampedEnd + step;
+    if (nextStart < 0) {
+      nextEnd += -nextStart;
+      nextStart = 0;
+    }
+    if (nextEnd >= totalChartRows) {
+      const over = nextEnd - (totalChartRows - 1);
+      nextStart = Math.max(0, nextStart - over);
+      nextEnd = totalChartRows - 1;
+    }
+    setZoomRange([nextStart, nextEnd]);
+  };
+
+  // Compute chart y-axis scale for visible series & zoomed slice
+  let autoYMax = 0;
+  let autoYMin = 0;
+  if (data && visibleSeriesIndices.length > 0 && visibleRowIndices.length > 0) {
     if (chartStyle === "stacked") {
-      for (let r = 0; r < data.row_labels.length; r++) {
+      for (const r of visibleRowIndices) {
         let posSum = 0;
         let negSum = 0;
         for (const s of visibleSeriesIndices) {
@@ -320,35 +411,105 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
           if (v >= 0) posSum += v;
           else negSum += v;
         }
-        yMax = Math.max(yMax, posSum);
-        yMin = Math.min(yMin, negSum);
+        autoYMax = Math.max(autoYMax, posSum);
+        autoYMin = Math.min(autoYMin, negSum);
       }
     } else {
-      for (let r = 0; r < data.row_labels.length; r++) {
+      for (const r of visibleRowIndices) {
         for (const s of visibleSeriesIndices) {
           const v = data.matrix[r][s] ?? 0;
-          yMax = Math.max(yMax, v);
-          yMin = Math.min(yMin, v);
+          autoYMax = Math.max(autoYMax, v);
+          autoYMin = Math.min(autoYMin, v);
         }
       }
     }
   }
-  if (yMax === yMin) {
-    yMax = yMax === 0 ? 1 : yMax * 1.1;
+
+  const parsedYMin =
+    yMinInput.trim() !== "" && Number.isFinite(Number(yMinInput))
+      ? Number(yMinInput)
+      : null;
+  const parsedYMax =
+    yMaxInput.trim() !== "" && Number.isFinite(Number(yMaxInput))
+      ? Number(yMaxInput)
+      : null;
+  const parsedTarget =
+    targetLineInput.trim() !== "" && Number.isFinite(Number(targetLineInput))
+      ? Number(targetLineInput)
+      : null;
+
+  let yMin = parsedYMin ?? autoYMin;
+  let yMax = parsedYMax ?? autoYMax;
+  if (parsedTarget !== null && parsedYMax === null && parsedTarget > yMax) {
+    yMax = parsedTarget * 1.05;
+  }
+  if (parsedTarget !== null && parsedYMin === null && parsedTarget < yMin) {
+    yMin = parsedTarget;
+  }
+  if (yMax <= yMin) {
+    yMax = yMin === 0 ? 1 : yMin + Math.abs(yMin) * 0.1 + 1;
   }
   const yRange = yMax - yMin || 1;
 
   const svgW = 900;
-  const svgH = 350;
-  const padL = 66;
+  const padL = 68;
   const padR = 24;
-  const padT = 20;
-  const padB = 78;
+  const padT = showValueLabels ? 28 : 20;
+  const padB = fullXLabels ? 118 : 78;
+  const svgH = chartHeight + (fullXLabels ? 40 : 0);
   const plotW = svgW - padL - padR;
-  const plotH = svgH - padT - padB;
+  const plotH = Math.max(120, svgH - padT - padB);
   const yToPx = (v: number) => padT + plotH - ((v - yMin) / yRange) * plotH;
-  const zeroY = yToPx(0);
+  const baselineVal = Math.max(yMin, Math.min(0, yMax));
+  const zeroY = yToPx(baselineVal);
   const gridTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => yMin + t * yRange);
+  const labelMaxLen = fullXLabels ? 36 : 16;
+  const labelAngle = fullXLabels ? -45 : -35;
+
+  const clientXToSvgX = (clientX: number): number | null => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const x = ((clientX - rect.left) / rect.width) * svgW;
+    return Math.max(padL, Math.min(padL + plotW, x));
+  };
+
+  const handleSvgMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (e.button !== 0 || visibleRowIndices.length <= 1) return;
+    const x = clientXToSvgX(e.clientX);
+    if (x === null) return;
+    setDragSelection({ startX: x, currentX: x });
+  };
+
+  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!dragSelection) return;
+    const x = clientXToSvgX(e.clientX);
+    if (x === null) return;
+    setDragSelection((prev) => (prev ? { ...prev, currentX: x } : null));
+  };
+
+  const finishDragZoom = () => {
+    if (!dragSelection) return;
+    const x0 = Math.min(dragSelection.startX, dragSelection.currentX);
+    const x1 = Math.max(dragSelection.startX, dragSelection.currentX);
+    setDragSelection(null);
+    if (x1 - x0 < 12 || visibleRowIndices.length <= 1) return;
+
+    const count = visibleRowIndices.length;
+    const frac0 = (x0 - padL) / plotW;
+    const frac1 = (x1 - padL) / plotW;
+    const localStart = Math.max(0, Math.min(count - 1, Math.floor(frac0 * count)));
+    const localEnd = Math.max(
+      localStart,
+      Math.min(count - 1, Math.ceil(frac1 * count) - 1)
+    );
+    const absStart = visibleRowIndices[localStart];
+    const absEnd = visibleRowIndices[Math.max(localStart, localEnd)];
+    if (absEnd >= absStart) {
+      setZoomRange([absStart, absEnd]);
+    }
+  };
 
   return (
     <div>
@@ -863,9 +1024,11 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                   justifyContent: "space-between",
                   marginBottom: 6,
                   fontSize: 12,
+                  flexWrap: "wrap",
+                  gap: 8,
                 }}
               >
-                <div className="row-flex muted">
+                <div className="row-flex muted" style={{ gap: 8, flexWrap: "wrap" }}>
                   <BarChart3 size={14} color="#38bdf8" />
                   <span>
                     {data.metric_labels.join(", ")} by{" "}
@@ -874,21 +1037,217 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                       ? ` × ${data.series_columns.join(" + ")}`
                       : ""}
                   </span>
+                  {isZoomed && (
+                    <span
+                      className="chip mono"
+                      style={{
+                        fontSize: 10,
+                        padding: "1px 6px",
+                        borderColor: "var(--accent)",
+                        color: "#38bdf8",
+                      }}
+                    >
+                      Zoom: #{clampedStart + 1}–#{clampedEnd + 1} of{" "}
+                      {totalChartRows}
+                    </span>
+                  )}
                 </div>
-                <div
-                  className="mono"
-                  style={{ color: "var(--accent)", minHeight: 18 }}
-                >
-                  {hovered
-                    ? `${data.row_labels[hovered.rowIdx]} · ${data.series_labels[hovered.seriesIdx]}: ${formatNum(data.matrix[hovered.rowIdx][hovered.seriesIdx])} (Row total: ${formatNum(data.row_totals[hovered.rowIdx])})`
-                    : "Hover over bars/points for exact values"}
+
+                <div className="row-flex" style={{ gap: 5, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: "3px 6px" }}
+                    disabled={totalChartRows <= 2 || visibleRowIndices.length <= 2}
+                    onClick={handleZoomIn}
+                    title="Zoom in on X-axis (or drag directly across the graph)"
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: "3px 6px" }}
+                    disabled={!isZoomed}
+                    onClick={handleZoomOut}
+                    title="Zoom out"
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  {isZoomed && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: "3px 6px" }}
+                        disabled={clampedStart <= 0}
+                        onClick={() => handlePan(-1)}
+                        title="Pan left"
+                      >
+                        <ChevronLeft size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: "3px 6px" }}
+                        disabled={clampedEnd >= totalChartRows - 1}
+                        onClick={() => handlePan(1)}
+                        title="Pan right"
+                      >
+                        <ChevronRight size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: "3px 7px", fontSize: 11 }}
+                        onClick={() => setZoomRange(null)}
+                        title="Reset zoom to full range"
+                      >
+                        <RotateCcw size={12} /> Reset
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showChartParams ? "btn-primary" : ""}`}
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    onClick={() => setShowChartParams((p) => !p)}
+                    title="Customize Y-axis min/max, target line, chart height, and labels"
+                  >
+                    <SlidersHorizontal size={12} /> Graph Options
+                  </button>
                 </div>
               </div>
 
-              <svg
-                viewBox={`0 0 ${svgW} ${svgH}`}
-                style={{ width: "100%", height: "auto", display: "block" }}
+              {/* Collapsible Graph Parameters Strip */}
+              {showChartParams && (
+                <div
+                  className="row-flex"
+                  style={{
+                    gap: 10,
+                    flexWrap: "wrap",
+                    padding: "8px 10px",
+                    marginBottom: 8,
+                    borderRadius: 6,
+                    background: "var(--surface-alt)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 11,
+                  }}
+                >
+                  <label className="row-flex muted" style={{ gap: 4 }}>
+                    Y Min:
+                    <input
+                      className="input mono"
+                      style={{ width: 68, height: 24, padding: "2px 6px", fontSize: 11 }}
+                      value={yMinInput}
+                      onChange={(e) => setYMinInput(e.target.value)}
+                      placeholder="Auto"
+                    />
+                  </label>
+                  <label className="row-flex muted" style={{ gap: 4 }}>
+                    Y Max:
+                    <input
+                      className="input mono"
+                      style={{ width: 68, height: 24, padding: "2px 6px", fontSize: 11 }}
+                      value={yMaxInput}
+                      onChange={(e) => setYMaxInput(e.target.value)}
+                      placeholder="Auto"
+                    />
+                  </label>
+                  <label className="row-flex muted" style={{ gap: 4 }}>
+                    Target Line:
+                    <input
+                      className="input mono"
+                      style={{ width: 68, height: 24, padding: "2px 6px", fontSize: 11 }}
+                      value={targetLineInput}
+                      onChange={(e) => setTargetLineInput(e.target.value)}
+                      placeholder="None"
+                    />
+                  </label>
+                  <label className="row-flex muted" style={{ gap: 4 }}>
+                    Height:
+                    <select
+                      className="select"
+                      style={{ width: 92, height: 24, padding: "1px 6px", fontSize: 11 }}
+                      value={chartHeight}
+                      onChange={(e) => setChartHeight(Number(e.target.value))}
+                    >
+                      <option value={260}>Compact</option>
+                      <option value={350}>Standard</option>
+                      <option value={480}>Tall</option>
+                    </select>
+                  </label>
+                  <label className="row-flex" style={{ gap: 5, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={showValueLabels}
+                      onChange={(e) => setShowValueLabels(e.target.checked)}
+                    />
+                    Value Labels
+                  </label>
+                  <label className="row-flex" style={{ gap: 5, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={fullXLabels}
+                      onChange={(e) => setFullXLabels(e.target.checked)}
+                    />
+                    Full X Labels
+                  </label>
+                  {(yMinInput || yMaxInput || targetLineInput) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      onClick={() => {
+                        setYMinInput("");
+                        setYMaxInput("");
+                        setTargetLineInput("");
+                      }}
+                    >
+                      Clear Bounds
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div
+                className="mono"
+                style={{
+                  color: "var(--accent)",
+                  minHeight: 18,
+                  fontSize: 12,
+                  marginBottom: 4,
+                  textAlign: "right",
+                }}
               >
+                {hovered
+                  ? `${data.row_labels[hovered.rowIdx]} · ${data.series_labels[hovered.seriesIdx]}: ${formatNum(data.matrix[hovered.rowIdx][hovered.seriesIdx])} (Row total: ${formatNum(data.row_totals[hovered.rowIdx])})`
+                  : "Hover for exact values · Drag across graph to zoom"}
+              </div>
+
+              <svg
+                ref={svgRef}
+                viewBox={`0 0 ${svgW} ${svgH}`}
+                style={{
+                  width: "100%",
+                  height: "auto",
+                  display: "block",
+                  userSelect: "none",
+                  cursor: dragSelection ? "col-resize" : "crosshair",
+                }}
+                onMouseDown={handleSvgMouseDown}
+                onMouseMove={handleSvgMouseMove}
+                onMouseUp={finishDragZoom}
+                onMouseLeave={() => {
+                  if (dragSelection) finishDragZoom();
+                }}
+              >
+                <defs>
+                  <clipPath id="pivot-plot-clip">
+                    <rect x={padL} y={padT} width={plotW} height={plotH} />
+                  </clipPath>
+                </defs>
+
                 {gridTicks.map((tick, i) => {
                   const y = yToPx(tick);
                   return (
@@ -931,191 +1290,277 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                 />
 
                 {/* Grouped Bar Chart */}
-                {chartStyle === "grouped" &&
-                  data.row_labels.map((rLbl, rIdx) => {
-                    const groupW = plotW / data.row_labels.length;
-                    const innerW = groupW * 0.78;
-                    const barW = Math.max(
-                      2,
-                      innerW / Math.max(visibleSeriesIndices.length, 1)
-                    );
-                    const startX = padL + rIdx * groupW + (groupW - innerW) / 2;
+                {chartStyle === "grouped" && (
+                  <>
+                    <g clipPath="url(#pivot-plot-clip)">
+                      {visibleRowIndices.map((rIdx, visRowPos) => {
+                        const groupW = plotW / visibleRowIndices.length;
+                        const innerW = groupW * 0.78;
+                        const barW = Math.max(
+                          2,
+                          innerW / Math.max(visibleSeriesIndices.length, 1)
+                        );
+                        const startX =
+                          padL + visRowPos * groupW + (groupW - innerW) / 2;
 
-                    return (
-                      <g key={rIdx}>
-                        {visibleSeriesIndices.map((sIdx, visPos) => {
-                          const val = data.matrix[rIdx][sIdx] ?? 0;
-                          const valY = yToPx(val);
-                          const barY = Math.min(valY, zeroY);
-                          const barH = Math.max(1, Math.abs(zeroY - valY));
-                          const x = startX + visPos * barW;
-                          const color =
-                            SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
-                          const isHov =
-                            hovered?.rowIdx === rIdx &&
-                            hovered?.seriesIdx === sIdx;
+                        return (
+                          <g key={rIdx}>
+                            {visibleSeriesIndices.map((sIdx, visPos) => {
+                              const val = data.matrix[rIdx][sIdx] ?? 0;
+                              const valY = yToPx(val);
+                              const barY = Math.min(valY, zeroY);
+                              const barH = Math.max(1, Math.abs(zeroY - valY));
+                              const x = startX + visPos * barW;
+                              const color =
+                                SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
+                              const isHov =
+                                hovered?.rowIdx === rIdx &&
+                                hovered?.seriesIdx === sIdx;
 
-                          return (
-                            <rect
-                              key={sIdx}
-                              x={x}
-                              y={barY}
-                              width={Math.max(2, barW - 1)}
-                              height={barH}
-                              rx={2}
-                              fill={color}
-                              opacity={hovered === null || isHov ? 0.92 : 0.45}
-                              style={{ cursor: "pointer" }}
-                              onMouseEnter={() =>
-                                setHovered({ rowIdx: rIdx, seriesIdx: sIdx })
-                              }
-                              onMouseLeave={() => setHovered(null)}
-                            />
-                          );
-                        })}
+                              return (
+                                <g key={sIdx}>
+                                  <rect
+                                    x={x}
+                                    y={barY}
+                                    width={Math.max(2, barW - 1)}
+                                    height={barH}
+                                    rx={2}
+                                    fill={color}
+                                    opacity={
+                                      hovered === null || isHov ? 0.92 : 0.45
+                                    }
+                                    style={{ cursor: "pointer" }}
+                                    onMouseEnter={() =>
+                                      setHovered({
+                                        rowIdx: rIdx,
+                                        seriesIdx: sIdx,
+                                      })
+                                    }
+                                    onMouseLeave={() => setHovered(null)}
+                                  />
+                                  {showValueLabels && barW >= 14 && (
+                                    <text
+                                      x={x + Math.max(2, barW - 1) / 2}
+                                      y={Math.max(padT + 10, barY - 4)}
+                                      textAnchor="middle"
+                                      fill="#e2e8f0"
+                                      fontSize="9.5"
+                                      fontFamily="var(--font-mono)"
+                                    >
+                                      {formatNum(val)}
+                                    </text>
+                                  )}
+                                </g>
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+                    </g>
+                    {visibleRowIndices.map((rIdx, visRowPos) => {
+                      const groupW = plotW / visibleRowIndices.length;
+                      const cx = padL + visRowPos * groupW + groupW / 2;
+                      return (
                         <text
-                          x={padL + rIdx * groupW + groupW / 2}
+                          key={rIdx}
+                          x={cx}
                           y={padT + plotH + 14}
                           textAnchor="end"
-                          transform={`rotate(-35 ${padL + rIdx * groupW + groupW / 2} ${padT + plotH + 14})`}
+                          transform={`rotate(${labelAngle} ${cx} ${padT + plotH + 14})`}
                           fill="#94a3b8"
                           fontSize="10"
                           fontFamily="var(--font-mono)"
                         >
-                          {truncateLabel(rLbl)}
+                          {truncateLabel(data.row_labels[rIdx], labelMaxLen)}
                         </text>
-                      </g>
-                    );
-                  })}
+                      );
+                    })}
+                  </>
+                )}
 
                 {/* Stacked Bar Chart */}
-                {chartStyle === "stacked" &&
-                  data.row_labels.map((rLbl, rIdx) => {
-                    const groupW = plotW / data.row_labels.length;
-                    const barW = Math.max(4, groupW * 0.68);
-                    const x = padL + rIdx * groupW + (groupW - barW) / 2;
-                    let posAcc = 0;
-                    let negAcc = 0;
+                {chartStyle === "stacked" && (
+                  <>
+                    <g clipPath="url(#pivot-plot-clip)">
+                      {visibleRowIndices.map((rIdx, visRowPos) => {
+                        const groupW = plotW / visibleRowIndices.length;
+                        const barW = Math.max(4, groupW * 0.68);
+                        const x =
+                          padL + visRowPos * groupW + (groupW - barW) / 2;
+                        let posAcc = 0;
+                        let negAcc = 0;
 
-                    return (
-                      <g key={rIdx}>
-                        {visibleSeriesIndices.map((sIdx) => {
-                          const val = data.matrix[rIdx][sIdx] ?? 0;
-                          const base = val >= 0 ? posAcc : negAcc;
-                          const top = base + val;
-                          if (val >= 0) posAcc = top;
-                          else negAcc = top;
+                        return (
+                          <g key={rIdx}>
+                            {visibleSeriesIndices.map((sIdx) => {
+                              const val = data.matrix[rIdx][sIdx] ?? 0;
+                              const base = val >= 0 ? posAcc : negAcc;
+                              const top = base + val;
+                              if (val >= 0) posAcc = top;
+                              else negAcc = top;
 
-                          const y1 = yToPx(top);
-                          const y2 = yToPx(base);
-                          const barY = Math.min(y1, y2);
-                          const barH = Math.max(0, Math.abs(y2 - y1));
-                          if (barH <= 0) return null;
+                              const y1 = yToPx(top);
+                              const y2 = yToPx(base);
+                              const barY = Math.min(y1, y2);
+                              const barH = Math.max(0, Math.abs(y2 - y1));
+                              if (barH <= 0) return null;
 
-                          const color =
-                            SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
-                          const isHov =
-                            hovered?.rowIdx === rIdx &&
-                            hovered?.seriesIdx === sIdx;
+                              const color =
+                                SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
+                              const isHov =
+                                hovered?.rowIdx === rIdx &&
+                                hovered?.seriesIdx === sIdx;
 
-                          return (
-                            <rect
-                              key={sIdx}
-                              x={x}
-                              y={barY}
-                              width={barW}
-                              height={barH}
-                              fill={color}
-                              opacity={hovered === null || isHov ? 0.92 : 0.45}
-                              style={{ cursor: "pointer" }}
-                              onMouseEnter={() =>
-                                setHovered({ rowIdx: rIdx, seriesIdx: sIdx })
-                              }
-                              onMouseLeave={() => setHovered(null)}
-                            />
-                          );
-                        })}
+                              return (
+                                <rect
+                                  key={sIdx}
+                                  x={x}
+                                  y={barY}
+                                  width={barW}
+                                  height={barH}
+                                  fill={color}
+                                  opacity={
+                                    hovered === null || isHov ? 0.92 : 0.45
+                                  }
+                                  style={{ cursor: "pointer" }}
+                                  onMouseEnter={() =>
+                                    setHovered({
+                                      rowIdx: rIdx,
+                                      seriesIdx: sIdx,
+                                    })
+                                  }
+                                  onMouseLeave={() => setHovered(null)}
+                                />
+                              );
+                            })}
+                            {showValueLabels && posAcc > 0 && (
+                              <text
+                                x={x + barW / 2}
+                                y={Math.max(padT + 10, yToPx(posAcc) - 4)}
+                                textAnchor="middle"
+                                fill="#e2e8f0"
+                                fontSize="9.5"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {formatNum(posAcc)}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </g>
+                    {visibleRowIndices.map((rIdx, visRowPos) => {
+                      const groupW = plotW / visibleRowIndices.length;
+                      const cx = padL + visRowPos * groupW + groupW / 2;
+                      return (
                         <text
-                          x={x + barW / 2}
+                          key={rIdx}
+                          x={cx}
                           y={padT + plotH + 14}
                           textAnchor="end"
-                          transform={`rotate(-35 ${x + barW / 2} ${padT + plotH + 14})`}
+                          transform={`rotate(${labelAngle} ${cx} ${padT + plotH + 14})`}
                           fill="#94a3b8"
                           fontSize="10"
                           fontFamily="var(--font-mono)"
                         >
-                          {truncateLabel(rLbl)}
+                          {truncateLabel(data.row_labels[rIdx], labelMaxLen)}
                         </text>
-                      </g>
-                    );
-                  })}
+                      );
+                    })}
+                  </>
+                )}
 
                 {/* Multi-Line Chart */}
                 {chartStyle === "line" && (
                   <>
-                    {visibleSeriesIndices.map((sIdx) => {
-                      const color =
-                        SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
-                      const pts = data.row_labels
-                        .map((_, rIdx) => {
-                          const cx =
-                            data.row_labels.length === 1
-                              ? padL + plotW / 2
-                              : padL +
-                                (rIdx / (data.row_labels.length - 1)) * plotW;
-                          const cy = yToPx(data.matrix[rIdx][sIdx] ?? 0);
-                          return `${cx},${cy}`;
-                        })
-                        .join(" ");
-
-                      return (
-                        <g key={sIdx}>
-                          <polyline
-                            fill="none"
-                            stroke={color}
-                            strokeWidth="2.2"
-                            points={pts}
-                          />
-                          {data.row_labels.map((_, rIdx) => {
+                    <g clipPath="url(#pivot-plot-clip)">
+                      {visibleSeriesIndices.map((sIdx) => {
+                        const color =
+                          SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
+                        const pts = visibleRowIndices
+                          .map((rIdx, visRowPos) => {
                             const cx =
-                              data.row_labels.length === 1
+                              visibleRowIndices.length === 1
                                 ? padL + plotW / 2
                                 : padL +
-                                  (rIdx / (data.row_labels.length - 1)) * plotW;
+                                  (visRowPos / (visibleRowIndices.length - 1)) *
+                                    plotW;
                             const cy = yToPx(data.matrix[rIdx][sIdx] ?? 0);
-                            const isHov =
-                              hovered?.rowIdx === rIdx &&
-                              hovered?.seriesIdx === sIdx;
-                            return (
-                              <circle
-                                key={rIdx}
-                                cx={cx}
-                                cy={cy}
-                                r={isHov ? 6 : 3.5}
-                                fill={isHov ? "#f8fafc" : color}
-                                stroke={color}
-                                strokeWidth="1.5"
-                                style={{ cursor: "pointer" }}
-                                onMouseEnter={() =>
-                                  setHovered({ rowIdx: rIdx, seriesIdx: sIdx })
-                                }
-                                onMouseLeave={() => setHovered(null)}
-                              />
-                            );
-                          })}
-                        </g>
-                      );
-                    })}
-                    {data.row_labels.map((rLbl, rIdx) => {
+                            return `${cx},${cy}`;
+                          })
+                          .join(" ");
+
+                        return (
+                          <g key={sIdx}>
+                            <polyline
+                              fill="none"
+                              stroke={color}
+                              strokeWidth="2.2"
+                              points={pts}
+                            />
+                            {visibleRowIndices.map((rIdx, visRowPos) => {
+                              const cx =
+                                visibleRowIndices.length === 1
+                                  ? padL + plotW / 2
+                                  : padL +
+                                    (visRowPos /
+                                      (visibleRowIndices.length - 1)) *
+                                      plotW;
+                              const val = data.matrix[rIdx][sIdx] ?? 0;
+                              const cy = yToPx(val);
+                              const isHov =
+                                hovered?.rowIdx === rIdx &&
+                                hovered?.seriesIdx === sIdx;
+                              return (
+                                <g key={rIdx}>
+                                  <circle
+                                    cx={cx}
+                                    cy={cy}
+                                    r={isHov ? 6 : 3.5}
+                                    fill={isHov ? "#f8fafc" : color}
+                                    stroke={color}
+                                    strokeWidth="1.5"
+                                    style={{ cursor: "pointer" }}
+                                    onMouseEnter={() =>
+                                      setHovered({
+                                        rowIdx: rIdx,
+                                        seriesIdx: sIdx,
+                                      })
+                                    }
+                                    onMouseLeave={() => setHovered(null)}
+                                  />
+                                  {showValueLabels && (
+                                    <text
+                                      x={cx}
+                                      y={Math.max(padT + 10, cy - 7)}
+                                      textAnchor="middle"
+                                      fill="#e2e8f0"
+                                      fontSize="9.5"
+                                      fontFamily="var(--font-mono)"
+                                    >
+                                      {formatNum(val)}
+                                    </text>
+                                  )}
+                                </g>
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+                    </g>
+                    {visibleRowIndices.map((rIdx, visRowPos) => {
                       const cx =
-                        data.row_labels.length === 1
+                        visibleRowIndices.length === 1
                           ? padL + plotW / 2
                           : padL +
-                            (rIdx / (data.row_labels.length - 1)) * plotW;
+                            (visRowPos / (visibleRowIndices.length - 1)) *
+                              plotW;
                       const showLabel =
-                        data.row_labels.length <= 18 ||
-                        rIdx % Math.ceil(data.row_labels.length / 12) === 0 ||
-                        rIdx === data.row_labels.length - 1;
+                        visibleRowIndices.length <= 18 ||
+                        visRowPos %
+                          Math.ceil(visibleRowIndices.length / 12) ===
+                          0 ||
+                        visRowPos === visibleRowIndices.length - 1;
                       if (!showLabel) return null;
                       return (
                         <text
@@ -1123,17 +1568,71 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                           x={cx}
                           y={padT + plotH + 14}
                           textAnchor="end"
-                          transform={`rotate(-35 ${cx} ${padT + plotH + 14})`}
+                          transform={`rotate(${labelAngle} ${cx} ${padT + plotH + 14})`}
                           fill="#94a3b8"
                           fontSize="10"
                           fontFamily="var(--font-mono)"
                         >
-                          {truncateLabel(rLbl)}
+                          {truncateLabel(data.row_labels[rIdx], labelMaxLen)}
                         </text>
                       );
                     })}
                   </>
                 )}
+
+                {/* Optional Horizontal Target / Reference Line */}
+                {parsedTarget !== null &&
+                  parsedTarget >= yMin &&
+                  parsedTarget <= yMax && (
+                    <g>
+                      <line
+                        x1={padL}
+                        x2={svgW - padR}
+                        y1={yToPx(parsedTarget)}
+                        y2={yToPx(parsedTarget)}
+                        stroke="#f43f5e"
+                        strokeWidth="1.8"
+                        strokeDasharray="6 4"
+                      />
+                      <rect
+                        x={svgW - padR - 92}
+                        y={yToPx(parsedTarget) - 18}
+                        width={90}
+                        height={16}
+                        rx={3}
+                        fill="rgba(244, 63, 94, 0.2)"
+                        stroke="#f43f5e"
+                        strokeWidth="0.8"
+                      />
+                      <text
+                        x={svgW - padR - 47}
+                        y={yToPx(parsedTarget) - 6}
+                        textAnchor="middle"
+                        fill="#fda4af"
+                        fontSize="10"
+                        fontFamily="var(--font-mono)"
+                      >
+                        Target: {formatNum(parsedTarget)}
+                      </text>
+                    </g>
+                  )}
+
+                {/* Drag-to-zoom translucent selection box */}
+                {dragSelection &&
+                  Math.abs(dragSelection.currentX - dragSelection.startX) > 4 && (
+                    <rect
+                      x={Math.min(dragSelection.startX, dragSelection.currentX)}
+                      y={padT}
+                      width={Math.abs(
+                        dragSelection.currentX - dragSelection.startX
+                      )}
+                      height={plotH}
+                      fill="rgba(56, 189, 248, 0.2)"
+                      stroke="#38bdf8"
+                      strokeWidth="1"
+                      strokeDasharray="4 2"
+                    />
+                  )}
               </svg>
             </div>
           )}
