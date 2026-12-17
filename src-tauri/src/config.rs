@@ -43,6 +43,8 @@ pub struct JoinRulesFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinRule {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default)]
     pub description: String,
     pub left: JoinEndpoint,

@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   BarChart3,
+  BookmarkPlus,
   CheckCircle2,
   Code2,
   Download,
@@ -21,6 +22,7 @@ import { SearchableSelect } from "../components/SearchableSelect";
 import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
 import {
   DuplicateCheckPayload,
+  ExplorerSqlLaunchRequest,
   FolderCsvEntry,
   PreviewPage,
   SingleCsvProfilePayload,
@@ -30,6 +32,8 @@ import {
 interface CsvExplorerProps {
   folderPath: string | null;
   folderCsvs: FolderCsvEntry[];
+  launchRequest?: ExplorerSqlLaunchRequest | null;
+  onSaveAsRule?: (sql: string) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -41,6 +45,8 @@ function formatBytes(bytes: number): string {
 export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   folderPath,
   folderCsvs,
+  launchRequest = null,
+  onSaveAsRule,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(null);
@@ -143,8 +149,10 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setProfile(res);
         setSelectedPath(trimmed);
         await loadPage(res.result_id, 0, pageLimit, emptyFilter);
+        return res;
       } catch (err) {
         setError(String(err));
+        return null;
       } finally {
         setInspecting(false);
       }
@@ -152,12 +160,54 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     [loadPage, pageLimit]
   );
 
-  // Auto-clear selection if working folder changes and previously selected file was inside old folder
+  // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
+  const lastLaunchIdRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!selectedPath && folderCsvs.length > 0) {
-      // Keep unloaded until user picks a CSV (respects pre-read gating)
-    }
-  }, [folderCsvs, selectedPath]);
+    if (!launchRequest || launchRequest.id === lastLaunchIdRef.current) return;
+    lastLaunchIdRef.current = launchRequest.id;
+    let cancelled = false;
+
+    (async () => {
+      setSubTab("sql");
+      setSqlText(launchRequest.sql);
+      setSqlError(null);
+      const loaded = await runInspect(launchRequest.csvPath);
+      if (cancelled || !loaded) return;
+      setSqlRunning(true);
+      try {
+        const stem = loaded.file_name.replace(/\.csv$/i, "");
+        const res = await invoke<SqlQueryResultPayload>("run_explorer_sql", {
+          resultId: loaded.result_id,
+          primaryTableName: stem,
+          folderPath: folderPath ?? null,
+          sql: launchRequest.sql,
+        });
+        if (cancelled) return;
+        setSqlResult(res);
+        setSqlViewMode("table");
+        const nextPage = await invoke<PreviewPage>("get_result_page", {
+          resultId: res.result_id,
+          offset: 0,
+          limit: sqlPageLimit,
+        });
+        if (!cancelled) {
+          setSqlPage(nextPage);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setSqlError(String(err));
+          setSqlResult(null);
+          setSqlPage(null);
+        }
+      } finally {
+        if (!cancelled) setSqlRunning(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [launchRequest, runInspect, folderPath, sqlPageLimit]);
 
   const handleBrowseAnyCsv = async () => {
     const picked = await open({
@@ -729,6 +779,25 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                             Find Nulls
                           </button>
                         </>
+                      )}
+                      {onSaveAsRule && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={!sqlText.trim()}
+                          onClick={() => {
+                            const stem = profile.file_name.replace(/\.csv$/i, "");
+                            const normalized = sqlText.replace(
+                              /\b(FROM|JOIN)\s+data\b/gi,
+                              `$1 ${stem}`
+                            );
+                            onSaveAsRule(normalized);
+                          }}
+                          title="Send this SQL query to the SQL Rule Generator to save as a reusable check/join rule"
+                        >
+                          <BookmarkPlus size={13} />
+                          Save as Rule
+                        </button>
                       )}
                       <button
                         type="button"

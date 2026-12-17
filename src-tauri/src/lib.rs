@@ -8,12 +8,12 @@ use config::{
     read_csv_headers, upsert_file_set_impl, FolderCsvEntry, SlotSpec, WorkspaceConfigPayload,
 };
 use engine::{
-    cache_csv_to_parquet_impl, check_csv_duplicates_impl, execute_join_pipeline_with_folder_impl,
-    export_result_impl, get_filtered_result_page_impl, get_result_chart_data_impl,
-    get_result_multi_pivot_data_impl, get_result_page_impl, get_result_pivot_data_impl,
-    inspect_single_csv_impl, run_explorer_sql_impl, ChartSeriesPayload, DuplicateCheckPayload,
-    MultiPivotPayload, PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage,
-    SingleCsvProfilePayload, SqlQueryResultPayload,
+    cache_csv_to_parquet_impl, check_csv_duplicates_impl, cleanup_old_cache_files_impl,
+    execute_join_pipeline_with_folder_impl, export_result_impl, get_filtered_result_page_impl,
+    get_result_chart_data_impl, get_result_multi_pivot_data_impl, get_result_page_impl,
+    get_result_pivot_data_impl, inspect_single_csv_impl, run_explorer_sql_impl, ChartSeriesPayload,
+    DuplicateCheckPayload, MultiPivotPayload, PipelineRunSummary, PivotDataPayload,
+    PivotQueryRequest, PreviewPage, SingleCsvProfilePayload, SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -357,6 +357,13 @@ async fn run_explorer_sql(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|_app| {
+            // Auto-clean cached .parquet files older than 24 hours in the background
+            std::thread::spawn(|| {
+                let _ = cleanup_old_cache_files_impl(24 * 60 * 60);
+            });
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![

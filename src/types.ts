@@ -40,6 +40,7 @@ export interface PrecheckSpec {
 
 export interface JoinRule {
   name: string;
+  group?: string | null;
   description: string;
   left: JoinEndpoint;
   right: JoinEndpoint;
@@ -48,6 +49,13 @@ export interface JoinRule {
   select_columns: SelectColumnsSpec;
   precheck: PrecheckSpec;
   save_as?: string | null;
+}
+
+export interface ExplorerSqlLaunchRequest {
+  id: number;
+  csvPath: string;
+  sql: string;
+  title?: string;
 }
 
 export interface WorkspaceConfigPayload {

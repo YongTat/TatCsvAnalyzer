@@ -1923,9 +1923,321 @@ pub struct SqlQueryResultPayload {
     pub registered_tables: Vec<String>,
 }
 
+fn is_structural_sql_keyword(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "FULL"
+            | "CROSS"
+            | "ON"
+            | "GROUP"
+            | "ORDER"
+            | "BY"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IS"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "IN"
+            | "LIKE"
+            | "ILIKE"
+            | "BETWEEN"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "DISTINCT"
+            | "UNION"
+            | "ALL"
+            | "ASC"
+            | "DESC"
+            | "WITH"
+            | "OVER"
+            | "PARTITION"
+            | "USING"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "CAST"
+            | "EXISTS"
+            | "NULLS"
+            | "FIRST"
+            | "LAST"
+    )
+}
+
+/// Rewrites SQL column and table identifiers case-insensitively (Oracle SQL Developer style)
+/// to match the exact casing in the registered Polars tables, while preserving string literals,
+/// comments, SQL keywords, function calls, and `AS` aliases.
+fn rewrite_sql_identifiers_case_insensitive(
+    sql: &str,
+    table_ci_map: &HashMap<String, String>,
+    table_cols_ci: &HashMap<String, HashMap<String, String>>,
+    global_col_ci: &HashMap<String, String>,
+) -> String {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+
+    // Pass 1: collect table aliases from `FROM tbl [AS] alias` and `JOIN tbl [AS] alias`
+    let mut alias_to_table: HashMap<String, String> = HashMap::new();
+    {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let b = bytes[i];
+            if b == b'\'' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push("'STR'".to_string());
+            } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            } else if b == b'"' {
+                let start = i + 1;
+                i += 1;
+                while i < len && bytes[i] != b'"' {
+                    i += 1;
+                }
+                tokens.push(sql[start..i].to_string());
+                if i < len {
+                    i += 1;
+                }
+            } else if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(sql[start..i].to_string());
+            } else if b.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                tokens.push((b as char).to_string());
+                i += 1;
+            }
+        }
+
+        for idx in 0..tokens.len() {
+            let u = tokens[idx].to_ascii_uppercase();
+            if (u == "FROM" || u == "JOIN") && idx + 1 < tokens.len() {
+                let tbl_lower = tokens[idx + 1].to_ascii_lowercase();
+                if let Some(actual_tbl) = table_ci_map.get(&tbl_lower) {
+                    let mut alias_idx = idx + 2;
+                    if alias_idx < tokens.len()
+                        && tokens[alias_idx].eq_ignore_ascii_case("AS")
+                    {
+                        alias_idx += 1;
+                    }
+                    if alias_idx < tokens.len() {
+                        let cand = &tokens[alias_idx];
+                        let cand_upper = cand.to_ascii_uppercase();
+                        let is_ident = cand
+                            .bytes()
+                            .next()
+                            .map(|c| c.is_ascii_alphabetic() || c == b'_')
+                            .unwrap_or(false);
+                        if is_ident && !is_structural_sql_keyword(&cand_upper) {
+                            alias_to_table
+                                .insert(cand.to_ascii_lowercase(), actual_tbl.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: rewrite identifiers in place preserving exact formatting
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0;
+    let mut prev_word_upper = String::new();
+    let mut prev_ident_lower = String::new();
+    let mut after_dot = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Single-quoted string literal: copy verbatim
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            prev_word_upper.clear();
+            after_dot = false;
+            continue;
+        }
+
+        // Line comment: copy verbatim
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // Block comment: copy verbatim
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
+        // Double-quoted identifier: resolve column or table name case-insensitively
+        if b == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            let ident = &sql[start..i];
+            if i < len {
+                i += 1;
+            }
+            let ident_lower = ident.to_ascii_lowercase();
+            let resolved = if prev_word_upper == "FROM" || prev_word_upper == "JOIN" {
+                table_ci_map.get(&ident_lower).map(String::as_str)
+            } else if prev_word_upper == "AS" {
+                None
+            } else if after_dot {
+                let tbl = alias_to_table
+                    .get(&prev_ident_lower)
+                    .or_else(|| table_ci_map.get(&prev_ident_lower));
+                tbl.and_then(|t| table_cols_ci.get(t))
+                    .and_then(|m| m.get(&ident_lower))
+                    .or_else(|| global_col_ci.get(&ident_lower))
+                    .map(String::as_str)
+            } else {
+                global_col_ci.get(&ident_lower).map(String::as_str)
+            };
+            out.push('"');
+            out.push_str(resolved.unwrap_or(ident));
+            out.push('"');
+            prev_word_upper = ident.to_ascii_uppercase();
+            prev_ident_lower = ident_lower;
+            after_dot = false;
+            continue;
+        }
+
+        // Unquoted identifier
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &sql[start..i];
+            let ident_upper = ident.to_ascii_uppercase();
+            let ident_lower = ident.to_ascii_lowercase();
+
+            // Peek next non-whitespace char to detect function calls like COUNT(...)
+            let mut peek = i;
+            while peek < len && bytes[peek].is_ascii_whitespace() {
+                peek += 1;
+            }
+            let before_lparen = peek < len && bytes[peek] == b'(';
+            let before_dot = peek < len && bytes[peek] == b'.';
+
+            let rewritten: Option<&str> = if prev_word_upper == "FROM" || prev_word_upper == "JOIN"
+            {
+                table_ci_map.get(&ident_lower).map(String::as_str)
+            } else if prev_word_upper == "AS" || before_lparen || before_dot {
+                None
+            } else if after_dot {
+                let tbl = alias_to_table
+                    .get(&prev_ident_lower)
+                    .or_else(|| table_ci_map.get(&prev_ident_lower));
+                tbl.and_then(|t| table_cols_ci.get(t))
+                    .and_then(|m| m.get(&ident_lower))
+                    .or_else(|| global_col_ci.get(&ident_lower))
+                    .map(String::as_str)
+            } else if is_structural_sql_keyword(&ident_upper) {
+                None
+            } else {
+                global_col_ci.get(&ident_lower).map(String::as_str)
+            };
+
+            out.push_str(rewritten.unwrap_or(ident));
+            prev_word_upper = ident_upper;
+            prev_ident_lower = ident_lower;
+            after_dot = false;
+            continue;
+        }
+
+        if b == b'.' {
+            out.push('.');
+            after_dot = true;
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // Other punctuation/operators/digits
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        if !b.is_ascii_digit() {
+            prev_word_upper.clear();
+            after_dot = false;
+        }
+    }
+
+    out
+}
+
 /// Runs an ad-hoc Polars SQL query against the currently loaded CSV in CSV Explorer
 /// (registered as both `data` and its filename stem), plus any other CSVs in the
 /// working folder referenced by stem in the query.
+/// Column and table identifiers are resolved case-insensitively (SQL Developer style).
 pub fn run_explorer_sql_impl(
     result_id: &str,
     primary_table_name: &str,
@@ -1941,23 +2253,50 @@ pub fn run_explorer_sql_impl(
     let path = lookup_result_path(result_id)?;
     let mut ctx = polars::sql::SQLContext::new();
     let mut registered_tables: Vec<String> = Vec::new();
-    let mut registered_lower: HashSet<String> = HashSet::new();
+    let mut table_ci_map: HashMap<String, String> = HashMap::new();
+    let mut table_cols_ci: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut global_col_ci: HashMap<String, String> = HashMap::new();
+
+    let register_schema_cols = |tbl_name: &str,
+                                mut lf: LazyFrame,
+                                table_cols_ci: &mut HashMap<String, HashMap<String, String>>,
+                                global_col_ci: &mut HashMap<String, String>| {
+        if let Ok(schema) = lf.collect_schema() {
+            let mut per_tbl = HashMap::new();
+            for name in schema.iter_names() {
+                let s = name.to_string();
+                let low = s.to_ascii_lowercase();
+                per_tbl.insert(low.clone(), s.clone());
+                global_col_ci.entry(low).or_insert(s);
+            }
+            table_cols_ci.insert(tbl_name.to_string(), per_tbl);
+        }
+    };
 
     // Register primary loaded CSV as `data`
     let lf_data = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
         .map_err(|e| format!("Failed scanning loaded CSV '{}': {}", result_id, e))?;
+    register_schema_cols(
+        "data",
+        lf_data.clone(),
+        &mut table_cols_ci,
+        &mut global_col_ci,
+    );
     ctx.register("data", lf_data);
     registered_tables.push("data".to_string());
-    registered_lower.insert("data".to_string());
+    table_ci_map.insert("data".to_string(), "data".to_string());
 
     // Also register under its filename stem (e.g. equipment_info)
     let stem_clean = primary_table_name.trim().trim_end_matches(".csv").trim();
-    if !stem_clean.is_empty() && !registered_lower.contains(&stem_clean.to_ascii_lowercase()) {
+    if !stem_clean.is_empty() && !table_ci_map.contains_key(&stem_clean.to_ascii_lowercase()) {
         let lf_stem = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
             .map_err(|e| format!("Failed scanning loaded CSV '{}': {}", result_id, e))?;
+        if let Some(cols_map) = table_cols_ci.get("data").cloned() {
+            table_cols_ci.insert(stem_clean.to_string(), cols_map);
+        }
         ctx.register(stem_clean, lf_stem);
         registered_tables.push(stem_clean.to_string());
-        registered_lower.insert(stem_clean.to_ascii_lowercase());
+        table_ci_map.insert(stem_clean.to_ascii_lowercase(), stem_clean.to_string());
     }
 
     // Lazily register any other working-folder CSVs mentioned in the SQL query
@@ -1966,7 +2305,7 @@ pub fn run_explorer_sql_impl(
         if let Ok(entries) = crate::config::list_folder_csvs_impl(folder) {
             for entry in entries {
                 let st_lower = entry.stem.to_ascii_lowercase();
-                if registered_lower.contains(&st_lower) {
+                if table_ci_map.contains_key(&st_lower) {
                     continue;
                 }
                 if sql_lower.contains(&st_lower) {
@@ -1975,17 +2314,30 @@ pub fn run_explorer_sql_impl(
                         .with_infer_schema_length(Some(1000))
                         .finish()
                     {
+                        register_schema_cols(
+                            &entry.stem,
+                            other_lf.clone(),
+                            &mut table_cols_ci,
+                            &mut global_col_ci,
+                        );
                         ctx.register(&entry.stem, other_lf);
                         registered_tables.push(entry.stem.clone());
-                        registered_lower.insert(st_lower);
+                        table_ci_map.insert(st_lower, entry.stem.clone());
                     }
                 }
             }
         }
     }
 
+    let rewritten_sql = rewrite_sql_identifiers_case_insensitive(
+        trimmed_sql,
+        &table_ci_map,
+        &table_cols_ci,
+        &global_col_ci,
+    );
+
     let mut df = ctx
-        .execute(trimmed_sql)
+        .execute(&rewritten_sql)
         .map_err(|e| format!("SQL error: {}", e))?
         .collect()
         .map_err(|e| format!("Failed executing SQL query: {}", e))?;
@@ -2023,5 +2375,54 @@ pub fn run_explorer_sql_impl(
         registered_tables,
     })
 }
+
+/// Removes `.parquet` files older than `max_age_secs` inside `dir` and its `results/` subfolder.
+/// Best-effort: ignores files that are currently locked or cannot be removed.
+pub fn cleanup_old_cache_files_in_dir(dir: &Path, max_age_secs: u64) -> usize {
+    let now = SystemTime::now();
+    let max_age = std::time::Duration::from_secs(max_age_secs);
+    let mut removed = 0usize;
+
+    let dirs_to_scan = [dir.to_path_buf(), dir.join("results")];
+    for target_dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&target_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_parquet = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("parquet"))
+                .unwrap_or(false);
+            if !is_parquet {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age >= max_age && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Cleans `.parquet` cache files older than `max_age_secs` in the default TatCsvAnalyser cache directory.
+pub fn cleanup_old_cache_files_impl(max_age_secs: u64) -> Result<usize, String> {
+    let cache_dir = resolve_cache_dir()?;
+    Ok(cleanup_old_cache_files_in_dir(&cache_dir, max_age_secs))
+}
+
 
 

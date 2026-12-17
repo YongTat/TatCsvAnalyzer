@@ -5,14 +5,18 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Code2,
   FolderSync,
+  Layers,
   Play,
   RefreshCw,
   Search,
   XCircle,
 } from "lucide-react";
 import {
+  ExplorerSqlLaunchRequest,
   FolderCsvEntry,
+  JoinRule,
   PrecheckReport,
   PrecheckSnapshot,
   SessionContext,
@@ -30,6 +34,7 @@ interface FileSetsAndPrecheckProps {
   onRunPrecheck: () => Promise<void>;
   onCheckChanges: () => Promise<void>;
   onOpenPrompt: () => void;
+  onOpenInExplorer: (req: ExplorerSqlLaunchRequest) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -56,6 +61,146 @@ function reportSeverityRank(report: PrecheckReport): number {
   return 2; // Passed last
 }
 
+function resolveSlotCsvPath(
+  fileSet: string | undefined,
+  slot: string | undefined,
+  session: SessionContext,
+  folderCsvs: FolderCsvEntry[]
+): string | null {
+  const sl = (slot ?? "").trim();
+  if (!sl) return null;
+  const fs = (fileSet ?? session.active_file_set ?? "").trim();
+  if (fs) {
+    const direct = session.slot_files[`${fs}.${sl}`];
+    if (direct && direct.trim()) return direct.trim();
+  }
+  // Check any assigned slot ending with `.slot`
+  const suffix = `.${sl.toLowerCase()}`;
+  for (const [k, p] of Object.entries(session.slot_files)) {
+    if (k.toLowerCase().endsWith(suffix) && p && p.trim()) {
+      return p.trim();
+    }
+  }
+  // Fall back to matching filename stem in Working Folder
+  const match = folderCsvs.find(
+    (f) => f.stem.toLowerCase() === sl.toLowerCase()
+  );
+  return match ? match.path : null;
+}
+
+function buildSqlAndCsvForReport(
+  report: PrecheckReport,
+  workspace: WorkspaceConfigPayload | null,
+  session: SessionContext,
+  folderCsvs: FolderCsvEntry[]
+): { csvPath: string; sql: string } | null {
+  // 1. Slot / file schema check: "slot:<fs>.<slot>"
+  if (report.rule_name.startsWith("slot:")) {
+    const rest = report.rule_name.slice("slot:".length);
+    const dotIdx = rest.indexOf(".");
+    const fsName = dotIdx >= 0 ? rest.slice(0, dotIdx) : undefined;
+    const slotName = dotIdx >= 0 ? rest.slice(dotIdx + 1) : rest;
+    const csvPath = resolveSlotCsvPath(fsName, slotName, session, folderCsvs);
+    if (!csvPath) return null;
+    return {
+      csvPath,
+      sql: `SELECT *\nFROM ${slotName}\nLIMIT 200`,
+    };
+  }
+
+  // 2. Join rule check (supports single or chained 3+ table rules)
+  const rules = workspace?.join_rules ?? [];
+  const rule = rules.find((r) => r.name === report.rule_name);
+  if (!rule) return null;
+
+  // Walk upstream `from_output` chain if present
+  const chain: JoinRule[] = [rule];
+  const visited = new Set<string>([rule.name]);
+  let cursor = rule;
+  while (cursor.left.from_output && cursor.left.from_output.trim()) {
+    const outName = cursor.left.from_output.trim();
+    const producer = rules.find(
+      (r) => r.save_as && r.save_as.trim() === outName && !visited.has(r.name)
+    );
+    if (!producer) break;
+    visited.add(producer.name);
+    chain.unshift(producer);
+    cursor = producer;
+  }
+
+  const baseRule = chain[0];
+  const baseSlot = baseRule.left.slot?.trim() || "";
+  const basePath = resolveSlotCsvPath(
+    baseRule.left.file_set,
+    baseSlot,
+    session,
+    folderCsvs
+  );
+  const rightSlot = rule.right.slot?.trim() || "";
+  const rightPath = resolveSlotCsvPath(
+    rule.right.file_set,
+    rightSlot,
+    session,
+    folderCsvs
+  );
+
+  // If duplicate right keys only (and no unmatched left keys), inspect duplicates on the right table
+  if (
+    report.unmatched_left_key_count === 0 &&
+    report.duplicate_right_key_count > 0 &&
+    rightPath &&
+    rightSlot &&
+    rule.keys.length > 0
+  ) {
+    const rKeys = rule.keys.map((k) => k.right).join(", ");
+    return {
+      csvPath: rightPath,
+      sql: `-- Inspect duplicate keys in ${rightSlot} (from check: ${rule.name})\nSELECT ${rKeys}, COUNT(*) AS dup_count\nFROM ${rightSlot}\nGROUP BY ${rKeys}\nHAVING COUNT(*) > 1\nORDER BY dup_count DESC\nLIMIT 200`,
+    };
+  }
+
+  const primaryPath = basePath ?? rightPath;
+  if (!primaryPath || !baseSlot) return null;
+
+  const baseAlias = baseRule.left.alias?.trim() || "t1";
+  const joinLines: string[] = [];
+  let lastRightAlias = "t2";
+  chain.forEach((step, idx) => {
+    const rSlot = step.right.slot?.trim() || `table_${idx + 2}`;
+    const rAlias = step.right.alias?.trim() || `t${idx + 2}`;
+    lastRightAlias = rAlias;
+    const jType = (step.join_type || "left").toUpperCase();
+    const sqlJoin =
+      jType === "INNER"
+        ? "INNER JOIN"
+        : jType === "RIGHT"
+          ? "RIGHT JOIN"
+          : jType === "FULL" || jType === "OUTER"
+            ? "FULL OUTER JOIN"
+            : "LEFT JOIN";
+    const onClauses =
+      step.keys.length > 0
+        ? step.keys
+            .map((k) => `${baseAlias}.${k.left} = ${rAlias}.${k.right}`)
+            .join(" AND ")
+        : "1 = 1";
+    joinLines.push(`${sqlJoin} ${rSlot} ${rAlias}\n  ON ${onClauses}`);
+  });
+
+  if (report.unmatched_left_key_count > 0 && rule.keys.length > 0) {
+    const firstRightKey = rule.keys[0].right;
+    return {
+      csvPath: primaryPath,
+      sql: `-- Unmatched left rows from check: ${rule.name}\nSELECT ${baseAlias}.*\nFROM ${baseSlot} ${baseAlias}\n${joinLines.join("\n")}\nWHERE ${lastRightAlias}.${firstRightKey} IS NULL\nLIMIT 200`,
+    };
+  }
+
+  return {
+    csvPath: primaryPath,
+    sql: `-- Query for check: ${rule.name}\nSELECT *\nFROM ${baseSlot} ${baseAlias}\n${joinLines.join("\n")}\nLIMIT 200`,
+  };
+}
+
 export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   workspace,
   session,
@@ -67,13 +212,28 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
   onRunPrecheck,
   onCheckChanges,
   onOpenPrompt,
+  onOpenInExplorer,
 }) => {
   const [failedOnly, setFailedOnly] = useState(false);
+  const [groupMode, setGroupMode] = useState<"rule_group" | "left_table" | "flat">(
+    "rule_group"
+  );
+  const [groupOpenOverrides, setGroupOpenOverrides] = useState<
+    Record<string, boolean>
+  >({});
   const [filesExpanded, setFilesExpanded] = useState(false);
   const [fileFilter, setFileFilter] = useState<"all" | "assigned" | "unassigned">(
     "all"
   );
   const [fileSearch, setFileSearch] = useState("");
+
+  const ruleByName = useMemo(() => {
+    const map = new Map<string, JoinRule>();
+    for (const r of workspace?.join_rules ?? []) {
+      map.set(r.name, r);
+    }
+    return map;
+  }, [workspace?.join_rules]);
 
   const reports = snapshot?.reports ?? [];
   const sortedReports = useMemo(() => {
@@ -85,6 +245,81 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
     const ordered = withIndex.map((x) => x.r);
     return failedOnly ? ordered.filter((r) => !r.passed) : ordered;
   }, [reports, failedOnly]);
+
+  const groupedReports = useMemo(() => {
+    if (groupMode === "flat") {
+      return [
+        {
+          name: "All Checks",
+          items: sortedReports,
+          failedCount: sortedReports.filter((r) => !r.passed).length,
+        },
+      ];
+    }
+
+    const groups = new Map<string, PrecheckReport[]>();
+    for (const rep of sortedReports) {
+      let gName: string;
+      if (rep.rule_name.startsWith("slot:")) {
+        gName = "File & Column Checks";
+      } else {
+        const rule = ruleByName.get(rep.rule_name);
+        if (groupMode === "left_table") {
+          gName =
+            rule?.left.slot?.trim() ||
+            rule?.left.from_output?.trim() ||
+            "Join Rule Checks";
+        } else {
+          gName = rule?.group?.trim() || "Join Rule Checks";
+        }
+      }
+      const list = groups.get(gName) ?? [];
+      list.push(rep);
+      groups.set(gName, list);
+    }
+
+    const result = Array.from(groups.entries()).map(([name, items]) => ({
+      name,
+      items,
+      failedCount: items.filter((r) => !r.passed).length,
+    }));
+
+    // Float groups with failures to the top, then alphabetical (keeping File & Column Checks last if clean)
+    result.sort((a, b) => {
+      const aHasFail = a.failedCount > 0 ? 0 : 1;
+      const bHasFail = b.failedCount > 0 ? 0 : 1;
+      if (aHasFail !== bHasFail) return aHasFail - bHasFail;
+      if (a.failedCount !== b.failedCount) return b.failedCount - a.failedCount;
+      if (a.name === "File & Column Checks" && b.name !== "File & Column Checks")
+        return 1;
+      if (b.name === "File & Column Checks" && a.name !== "File & Column Checks")
+        return -1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return result;
+  }, [sortedReports, groupMode, ruleByName]);
+
+  const isGroupExpanded = (groupName: string, grpFailedCount: number) => {
+    if (groupName in groupOpenOverrides) {
+      return groupOpenOverrides[groupName];
+    }
+    // Expand groups with failures by default; also expand if there's only 1 group
+    return grpFailedCount > 0 || groupedReports.length <= 1;
+  };
+
+  const toggleGroup = (groupName: string, grpFailedCount: number) => {
+    const currentlyOpen = isGroupExpanded(groupName, grpFailedCount);
+    setGroupOpenOverrides((prev) => ({ ...prev, [groupName]: !currentlyOpen }));
+  };
+
+  const setAllGroupsExpanded = (open: boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const g of groupedReports) {
+      next[g.name] = open;
+    }
+    setGroupOpenOverrides(next);
+  };
 
   const failedCount = useMemo(
     () => reports.filter((r) => !r.passed).length,
@@ -386,7 +621,7 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
       )}
 
       <div className="card">
-        <div className="card-header">
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
           <div className="row-flex">
             <h2 className="card-title">Pre-Analysis Reports</h2>
             {snapshot && (
@@ -399,19 +634,62 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
               </span>
             )}
           </div>
-          <div className="row-flex">
+          <div className="row-flex" style={{ flexWrap: "wrap", gap: 8 }}>
             {reports.length > 0 && (
-              <label
-                className="row-flex"
-                style={{ fontSize: 12, gap: 5, cursor: "pointer" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={failedOnly}
-                  onChange={(e) => setFailedOnly(e.target.checked)}
-                />
-                Failed only ({failedCount})
-              </label>
+              <>
+                <label className="row-flex muted" style={{ fontSize: 12, gap: 5 }}>
+                  <Layers size={12} />
+                  Group by:
+                  <select
+                    className="select"
+                    style={{ width: 125, fontSize: 12, padding: "4px 8px" }}
+                    value={groupMode}
+                    onChange={(e) => {
+                      setGroupMode(
+                        e.target.value as "rule_group" | "left_table" | "flat"
+                      );
+                      setGroupOpenOverrides({});
+                    }}
+                  >
+                    <option value="rule_group">Rule Group</option>
+                    <option value="left_table">Left Table</option>
+                    <option value="flat">None (Flat)</option>
+                  </select>
+                </label>
+
+                {groupMode !== "flat" && groupedReports.length > 1 && (
+                  <div className="row-flex" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ fontSize: 11, padding: "3px 7px" }}
+                      onClick={() => setAllGroupsExpanded(true)}
+                    >
+                      Expand All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ fontSize: 11, padding: "3px 7px" }}
+                      onClick={() => setAllGroupsExpanded(false)}
+                    >
+                      Collapse All
+                    </button>
+                  </div>
+                )}
+
+                <label
+                  className="row-flex"
+                  style={{ fontSize: 12, gap: 5, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={failedOnly}
+                    onChange={(e) => setFailedOnly(e.target.checked)}
+                  />
+                  Failed only ({failedCount})
+                </label>
+              </>
             )}
             {snapshot && (
               <button
@@ -442,119 +720,271 @@ export const FileSetsAndPrecheck: React.FC<FileSetsAndPrecheckProps> = ({
             to view passing checks.
           </div>
         ) : (
-          sortedReports.map((report) => (
-            <div key={report.rule_name} className="report-card">
-              <div
-                className="row-flex"
-                style={{ justifyContent: "space-between", marginBottom: 8 }}
-              >
-                <div className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
-                  {report.rule_name}
-                </div>
-                {report.passed ? (
-                  <span className="badge badge-ok">
-                    <CheckCircle2 size={12} /> Passed
-                  </span>
-                ) : report.missing_left_columns.length > 0 ||
-                  report.missing_right_columns.length > 0 ? (
-                  <span className="badge badge-err">
-                    <XCircle size={12} /> Missing Columns
-                  </span>
-                ) : (
-                  <span className="badge badge-warn">
-                    <AlertTriangle size={12} /> Warnings Found
-                  </span>
-                )}
-              </div>
-
-              {report.missing_left_columns.length > 0 && (
-                <div style={{ marginBottom: 6 }}>
-                  <span className="badge badge-err">Missing Left Columns</span>
-                  <div className="chip-list">
-                    {report.missing_left_columns.map((c) => (
-                      <span key={c} className="chip">
-                        {c}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {report.missing_right_columns.length > 0 && (
-                <div style={{ marginBottom: 6 }}>
-                  <span className="badge badge-err">Missing Right Columns</span>
-                  <div className="chip-list">
-                    {report.missing_right_columns.map((c) => (
-                      <span key={c} className="chip">
-                        {c}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {!report.rule_name.startsWith("slot:") && (
-                <div className="row-flex" style={{ marginTop: 6, fontSize: 12 }}>
-                  <div>
-                    Unmatched Left Keys:{" "}
-                    <strong
+          <div className="stack" style={{ gap: 10 }}>
+            {groupedReports.map((grp) => {
+              const expanded =
+                groupMode === "flat"
+                  ? true
+                  : isGroupExpanded(grp.name, grp.failedCount);
+              const passedInGrp = grp.items.length - grp.failedCount;
+              return (
+                <div
+                  key={grp.name}
+                  style={{
+                    border:
+                      groupMode === "flat"
+                        ? "none"
+                        : "1px solid var(--border-subtle)",
+                    borderRadius: 10,
+                    overflow: "hidden",
+                    background:
+                      groupMode === "flat"
+                        ? "transparent"
+                        : "rgba(15, 23, 42, 0.35)",
+                  }}
+                >
+                  {groupMode !== "flat" && (
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(grp.name, grp.failedCount)}
                       style={{
-                        color:
-                          report.unmatched_left_key_count > 0
-                            ? "var(--warn)"
-                            : "var(--success)",
+                        width: "100%",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "10px 14px",
+                        border: "none",
+                        borderBottom: expanded
+                          ? "1px solid var(--border-subtle)"
+                          : "none",
+                        background:
+                          grp.failedCount > 0
+                            ? "rgba(245, 158, 11, 0.08)"
+                            : "rgba(30, 41, 59, 0.55)",
+                        color: "var(--text)",
+                        cursor: "pointer",
+                        textAlign: "left",
                       }}
                     >
-                      {report.unmatched_left_key_count.toLocaleString()}
-                    </strong>
-                  </div>
-                  <div>
-                    Duplicate Right Key Groups:{" "}
-                    <strong
-                      style={{
-                        color:
-                          report.duplicate_right_key_count > 0
-                            ? "var(--warn)"
-                            : "var(--success)",
-                      }}
-                    >
-                      {report.duplicate_right_key_count.toLocaleString()}
-                    </strong>
-                  </div>
-                </div>
-              )}
+                      <div className="row-flex" style={{ gap: 8 }}>
+                        {expanded ? (
+                          <ChevronUp size={15} color="#94a3b8" />
+                        ) : (
+                          <ChevronDown size={15} color="#94a3b8" />
+                        )}
+                        <span style={{ fontWeight: 700, fontSize: 13 }}>
+                          {grp.name}
+                        </span>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          ({grp.items.length}{" "}
+                          {grp.items.length === 1 ? "check" : "checks"})
+                        </span>
+                      </div>
 
-              {report.sample_unmatched_keys.length > 0 && (
-                <div style={{ marginTop: 8 }}>
-                  <div className="muted" style={{ fontSize: 11 }}>
-                    Sample Unmatched Left Keys (
-                    {report.sample_unmatched_keys.length}):
-                  </div>
-                  <div className="chip-list">
-                    {report.sample_unmatched_keys.map((k, idx) => (
-                      <span key={`${k}-${idx}`} className="chip">
-                        {k}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
+                      <div className="row-flex" style={{ gap: 6 }}>
+                        {grp.failedCount > 0 ? (
+                          <span className="badge badge-warn">
+                            <AlertTriangle size={11} /> {grp.failedCount} failed
+                            {passedInGrp > 0 ? ` · ${passedInGrp} passed` : ""}
+                          </span>
+                        ) : (
+                          <span className="badge badge-ok">
+                            <CheckCircle2 size={11} /> All {grp.items.length}{" "}
+                            passed
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  )}
 
-              {report.warnings.length > 0 && (
-                <div style={{ marginTop: 8 }}>
-                  {report.warnings.map((w, idx) => (
+                  {expanded && (
                     <div
-                      key={idx}
-                      className="muted"
-                      style={{ fontSize: 12, color: "var(--warn)" }}
+                      style={{
+                        padding: groupMode === "flat" ? 0 : "10px 12px 2px",
+                      }}
                     >
-                      • {w}
+                      {grp.items.map((report) => {
+                        const launch = buildSqlAndCsvForReport(
+                          report,
+                          workspace,
+                          session,
+                          folderCsvs
+                        );
+                        return (
+                          <div key={report.rule_name} className="report-card">
+                            <div
+                              className="row-flex"
+                              style={{
+                                justifyContent: "space-between",
+                                marginBottom: 8,
+                                flexWrap: "wrap",
+                                gap: 8,
+                              }}
+                            >
+                              <div className="row-flex" style={{ gap: 8 }}>
+                                <div
+                                  className="mono"
+                                  style={{ fontWeight: 700, fontSize: 13 }}
+                                >
+                                  {report.rule_name}
+                                </div>
+                                {ruleByName.get(report.rule_name)?.group &&
+                                  groupMode !== "rule_group" && (
+                                    <span className="chip">
+                                      {ruleByName.get(report.rule_name)?.group}
+                                    </span>
+                                  )}
+                              </div>
+
+                              <div className="row-flex" style={{ gap: 8 }}>
+                                {launch && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    style={{
+                                      fontSize: 11,
+                                      padding: "3px 9px",
+                                      borderColor: "rgba(56, 189, 248, 0.45)",
+                                      color: "#38bdf8",
+                                    }}
+                                    onClick={() =>
+                                      onOpenInExplorer({
+                                        id: Date.now(),
+                                        csvPath: launch.csvPath,
+                                        sql: launch.sql,
+                                        title: report.rule_name,
+                                      })
+                                    }
+                                    title="Open in CSV Explorer and run the SQL query for this check"
+                                  >
+                                    <Code2 size={12} />
+                                    Open in CSV Explorer
+                                  </button>
+                                )}
+
+                                {report.passed ? (
+                                  <span className="badge badge-ok">
+                                    <CheckCircle2 size={12} /> Passed
+                                  </span>
+                                ) : report.missing_left_columns.length > 0 ||
+                                  report.missing_right_columns.length > 0 ? (
+                                  <span className="badge badge-err">
+                                    <XCircle size={12} /> Missing Columns
+                                  </span>
+                                ) : (
+                                  <span className="badge badge-warn">
+                                    <AlertTriangle size={12} /> Warnings Found
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {report.missing_left_columns.length > 0 && (
+                              <div style={{ marginBottom: 6 }}>
+                                <span className="badge badge-err">
+                                  Missing Left Columns
+                                </span>
+                                <div className="chip-list">
+                                  {report.missing_left_columns.map((c) => (
+                                    <span key={c} className="chip">
+                                      {c}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {report.missing_right_columns.length > 0 && (
+                              <div style={{ marginBottom: 6 }}>
+                                <span className="badge badge-err">
+                                  Missing Right Columns
+                                </span>
+                                <div className="chip-list">
+                                  {report.missing_right_columns.map((c) => (
+                                    <span key={c} className="chip">
+                                      {c}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {!report.rule_name.startsWith("slot:") && (
+                              <div
+                                className="row-flex"
+                                style={{ marginTop: 6, fontSize: 12 }}
+                              >
+                                <div>
+                                  Unmatched Left Keys:{" "}
+                                  <strong
+                                    style={{
+                                      color:
+                                        report.unmatched_left_key_count > 0
+                                          ? "var(--warn)"
+                                          : "var(--success)",
+                                    }}
+                                  >
+                                    {report.unmatched_left_key_count.toLocaleString()}
+                                  </strong>
+                                </div>
+                                <div>
+                                  Duplicate Right Key Groups:{" "}
+                                  <strong
+                                    style={{
+                                      color:
+                                        report.duplicate_right_key_count > 0
+                                          ? "var(--warn)"
+                                          : "var(--success)",
+                                    }}
+                                  >
+                                    {report.duplicate_right_key_count.toLocaleString()}
+                                  </strong>
+                                </div>
+                              </div>
+                            )}
+
+                            {report.sample_unmatched_keys.length > 0 && (
+                              <div style={{ marginTop: 8 }}>
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  Sample Unmatched Left Keys (
+                                  {report.sample_unmatched_keys.length}):
+                                </div>
+                                <div className="chip-list">
+                                  {report.sample_unmatched_keys.map((k, idx) => (
+                                    <span key={`${k}-${idx}`} className="chip">
+                                      {k}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {report.warnings.length > 0 && (
+                              <div style={{ marginTop: 8 }}>
+                                {report.warnings.map((w, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="muted"
+                                    style={{
+                                      fontSize: 12,
+                                      color: "var(--warn)",
+                                    }}
+                                  >
+                                    • {w}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
+                  )}
                 </div>
-              )}
-            </div>
-          ))
+              );
+            })}
+          </div>
         )}
       </div>
     </div>

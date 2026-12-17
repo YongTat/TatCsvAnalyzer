@@ -1067,5 +1067,74 @@ fn test_explorer_sql_single_and_cross_csv_join() {
     assert_eq!(page.rows[0][0], "E2");
 }
 
+#[test]
+fn test_cleanup_old_cache_files_in_dir() {
+    let tmp = tempdir().unwrap();
+    let results_dir = tmp.path().join("results");
+    fs::create_dir_all(&results_dir).unwrap();
+
+    let cache_pq = tmp.path().join("slot_cache.parquet");
+    let res_pq = results_dir.join("explore_1.parquet");
+    let keep_txt = results_dir.join("notes.txt");
+    fs::write(&cache_pq, b"dummy").unwrap();
+    fs::write(&res_pq, b"dummy").unwrap();
+    fs::write(&keep_txt, b"keep").unwrap();
+
+    // Fresh files should NOT be removed under 24h TTL
+    let removed_24h =
+        tat_csv_analyser_lib::engine::cleanup_old_cache_files_in_dir(tmp.path(), 24 * 60 * 60);
+    assert_eq!(removed_24h, 0);
+    assert!(cache_pq.is_file());
+    assert!(res_pq.is_file());
+
+    // With 0s TTL, only .parquet files are removed; non-parquet files stay untouched
+    let removed_now = tat_csv_analyser_lib::engine::cleanup_old_cache_files_in_dir(tmp.path(), 0);
+    assert_eq!(removed_now, 2);
+    assert!(!cache_pq.exists());
+    assert!(!res_pq.exists());
+    assert!(keep_txt.is_file());
+}
+
+#[test]
+fn test_explorer_sql_case_insensitive_columns_and_tables() {
+    let tmp = tempdir().unwrap();
+    let eqpt_path = tmp.path().join("equipment.csv");
+    let avail_path = tmp.path().join("availability.csv");
+    fs::write(
+        &eqpt_path,
+        "EQPT_ID,GROUP_NAME,DATE,CAPACITY\nE1,ETCH,2027-01-01,100\nE2,ETCH,2027-01-01,200\nE3,LITHO,2027-01-02,150\n",
+    )
+    .unwrap();
+    fs::write(&avail_path, "eqpt_id,uptime\nE1,99.5\nE3,95.0\n").unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(eqpt_path.to_str().unwrap()).unwrap();
+
+    // 1. Lowercase column names + uppercase table name `DATA` + string literal preserved
+    let res1 = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "equipment",
+        tmp.path().to_str(),
+        "select group_name, date, sum(capacity) as total_cap from DATA where group_name = 'ETCH' group by group_name, date",
+    )
+    .unwrap();
+    assert_eq!(res1.row_count, 1);
+    assert_eq!(res1.columns, vec!["GROUP_NAME", "DATE", "total_cap"]);
+
+    // 2. Mixed-case table names and mixed-case qualified columns across two CSVs with differing header cases
+    let res2 = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "equipment",
+        tmp.path().to_str(),
+        "SELECT e.eqpt_id, a.UPTIME FROM EQUIPMENT e LEFT JOIN AVAILABILITY a ON e.eqpt_id = a.EQPT_ID WHERE a.uptime IS NULL",
+    )
+    .unwrap();
+    assert_eq!(res2.row_count, 1);
+    let page = tat_csv_analyser_lib::engine::get_result_page_impl(&res2.result_id, 0, 10).unwrap();
+    assert_eq!(page.rows[0][0], "E2");
+}
+
+
+
 
 

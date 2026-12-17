@@ -25,6 +25,7 @@ interface RuleGeneratorProps {
   activeFileSet: string | null;
   folderCsvs: FolderCsvEntry[];
   onConfigReload: () => Promise<void>;
+  incomingSql?: { id: number; sql: string } | null;
 }
 
 interface EditableSqlStep {
@@ -63,6 +64,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
   activeFileSet,
   folderCsvs,
   onConfigReload,
+  incomingSql = null,
 }) => {
   const fileSetNames = useMemo(
     () => (workspace ? Object.keys(workspace.file_sets.file_sets) : []),
@@ -252,7 +254,9 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
     );
   };
 
-  const handleParseSql = async () => {
+  const handleParseSql = async (sqlOverride?: string) => {
+    const queryToParse = (sqlOverride ?? sql).trim();
+    if (!queryToParse) return;
     setParsing(true);
     setError(null);
     setStatusMsg(null);
@@ -260,7 +264,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
       const chain = await invoke<DraftJoinChain>(
         "generate_rule_chain_from_sql",
         {
-          sql,
+          sql: queryToParse,
           dialect,
         }
       );
@@ -302,6 +306,14 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
       setParsing(false);
     }
   };
+
+  const lastIncomingIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!incomingSql || incomingSql.id === lastIncomingIdRef.current) return;
+    lastIncomingIdRef.current = incomingSql.id;
+    setSql(incomingSql.sql);
+    handleParseSql(incomingSql.sql);
+  }, [incomingSql]);
 
   const handleCopyJson = async () => {
     try {
@@ -398,7 +410,7 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
             </select>
             <button
               className="btn btn-primary"
-              onClick={handleParseSql}
+              onClick={() => handleParseSql()}
               disabled={parsing}
             >
               <Wand2 size={15} />

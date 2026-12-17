@@ -95,6 +95,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   // Single-rule editor state
   const [originalName, setOriginalName] = useState<string | null>(null);
   const [name, setName] = useState("");
+  const [group, setGroup] = useState("");
   const [description, setDescription] = useState("");
   const [joinType, setJoinType] = useState("left");
   const [saveAs, setSaveAs] = useState("");
@@ -124,6 +125,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
 
   // Multi-table chain builder state (3+ tables)
   const [chainName, setChainName] = useState("multi_table_join");
+  const [chainGroup, setChainGroup] = useState("");
   const [chainDesc, setChainDesc] = useState("");
   const [chainBaseFs, setChainBaseFs] = useState(defaultFs);
   const [chainBaseSlot, setChainBaseSlot] = useState("");
@@ -149,10 +151,23 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
+  const existingGroups = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          rules
+            .map((r) => r.group?.trim() ?? "")
+            .filter((g) => g.length > 0)
+        )
+      ).sort(),
+    [rules]
+  );
+
   const loadRuleIntoForm = (rule: JoinRule, asCopy = false) => {
     setEditorMode("single");
     setOriginalName(asCopy ? null : rule.name);
     setName(asCopy ? `${rule.name}_copy` : rule.name);
+    setGroup(rule.group ?? "");
     setDescription(rule.description ?? "");
     setJoinType(rule.join_type || "left");
     setSaveAs(asCopy ? "" : rule.save_as ?? "");
@@ -177,6 +192,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setEditorMode("single");
     setOriginalName(null);
     setName("");
+    setGroup("");
     setDescription("");
     setJoinType("left");
     setSaveAs("");
@@ -210,6 +226,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setEditorMode("single");
     setOriginalName(null);
     setName(`${parentRule.name}_next`);
+    setGroup(parentRule.group ?? "");
     setDescription(`Chained step after ${parentRule.name}`);
     setJoinType("left");
     setSaveAs(`${parentRule.name}_next_out`);
@@ -280,6 +297,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   const draftRule: JoinRule = useMemo(
     () => ({
       name: name.trim() || "unnamed_rule",
+      group: group.trim() ? group.trim() : undefined,
       description: description.trim(),
       left: fromEndpointDraft(left),
       right: fromEndpointDraft(right),
@@ -299,6 +317,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     }),
     [
       name,
+      group,
       description,
       left,
       right,
@@ -317,6 +336,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   // Build ordered JoinRule[] from the Multi-Table Chain Builder
   const generatedChainRules: JoinRule[] = useMemo(() => {
     const prefix = chainName.trim() || "chain";
+    const grp = chainGroup.trim() ? chainGroup.trim() : undefined;
     const baseLeftCols = parseCsvList(chainBaseCols);
     let accumulatedCols = [...baseLeftCols];
 
@@ -340,6 +360,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
 
       return {
         name: `${prefix}_step${stepNum}`,
+        group: grp,
         description:
           chainDesc.trim() ||
           (isFirst
@@ -857,7 +878,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
               ))}
             </div>
 
-            <div className="grid-2" style={{ marginBottom: 12 }}>
+            <div className="grid-3" style={{ marginBottom: 12 }}>
               <div>
                 <label className="field-label">Chain Prefix Name</label>
                 <input
@@ -865,6 +886,16 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
                   value={chainName}
                   onChange={(e) => setChainName(e.target.value)}
                   placeholder="e.g. eqpt_full_check"
+                />
+              </div>
+              <div>
+                <label className="field-label">Check Group (optional)</label>
+                <input
+                  className="input"
+                  list="editor-rule-groups"
+                  value={chainGroup}
+                  onChange={(e) => setChainGroup(e.target.value)}
+                  placeholder="e.g. Equipment Checks"
                 />
               </div>
               <div>
@@ -1310,7 +1341,13 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
               </div>
             </div>
 
-            <div className="grid-2" style={{ marginBottom: 10 }}>
+            <datalist id="editor-rule-groups">
+              {existingGroups.map((g) => (
+                <option key={g} value={g} />
+              ))}
+            </datalist>
+
+            <div className="grid-3" style={{ marginBottom: 10 }}>
               <div>
                 <label className="field-label">Rule Name</label>
                 <input
@@ -1318,6 +1355,16 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. check_equipment_availability"
+                />
+              </div>
+              <div>
+                <label className="field-label">Check Group (optional)</label>
+                <input
+                  className="input"
+                  list="editor-rule-groups"
+                  value={group}
+                  onChange={(e) => setGroup(e.target.value)}
+                  placeholder="e.g. Equipment Checks"
                 />
               </div>
               <div>
