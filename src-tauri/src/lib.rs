@@ -10,12 +10,13 @@ use config::{
 };
 use engine::{
     cache_csv_to_parquet_impl, check_csv_duplicates_impl, cleanup_old_cache_files_impl,
-    concat_matching_csvs_impl, execute_join_pipeline_with_folder_impl, export_result_impl,
-    get_filtered_result_page_impl, get_result_chart_data_impl, get_result_multi_pivot_data_impl,
-    get_result_page_impl, get_result_pivot_data_impl, inspect_excel_sheet_impl,
-    inspect_single_csv_impl, list_excel_sheets_impl, run_explorer_sql_impl, ChartSeriesPayload,
-    ConcatCsvResultPayload, DuplicateCheckPayload, MultiPivotPayload, PipelineRunSummary,
-    PivotDataPayload, PivotQueryRequest, PreviewPage, SingleCsvProfilePayload,
+    compare_two_csvs_impl, compare_two_folders_impl, concat_matching_csvs_impl,
+    execute_join_pipeline_with_folder_impl, export_result_impl, get_filtered_result_page_impl,
+    get_result_chart_data_impl, get_result_multi_pivot_data_impl, get_result_page_impl,
+    get_result_pivot_data_impl, inspect_excel_sheet_impl, inspect_single_csv_impl,
+    list_excel_sheets_impl, run_explorer_sql_impl, ChartSeriesPayload, ConcatCsvResultPayload,
+    CsvDiffPayload, DuplicateCheckPayload, FolderDiffPayload, MultiPivotPayload,
+    PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage, SingleCsvProfilePayload,
     SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
@@ -415,6 +416,39 @@ async fn inspect_excel_sheet(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn compare_two_csvs(
+    left_path: String,
+    right_path: String,
+    key_columns: Vec<String>,
+    trim_and_ci: bool,
+    max_diff_rows: usize,
+) -> Result<CsvDiffPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_two_csvs_impl(
+            &left_path,
+            &right_path,
+            &key_columns,
+            trim_and_ci,
+            max_diff_rows,
+        )
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn compare_two_folders(
+    left_folder: String,
+    right_folder: String,
+) -> Result<FolderDiffPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_two_folders_impl(&left_folder, &right_folder)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -445,6 +479,8 @@ pub fn run() {
             inspect_single_csv,
             list_excel_sheets,
             inspect_excel_sheet,
+            compare_two_csvs,
+            compare_two_folders,
             check_csv_duplicates,
             run_explorer_sql,
             concat_matching_csvs,

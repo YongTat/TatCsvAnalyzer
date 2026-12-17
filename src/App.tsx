@@ -7,6 +7,7 @@ import {
   Database,
   FilePenLine,
   FileSearch,
+  GitCompare,
   Layers,
   Minus,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
 import appLogo from "./assets/logo.png";
 import { FileSetEditorModal } from "./components/FileSetEditorModal";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
+import { CsvCompare } from "./pages/CsvCompare";
 import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
 import { JoinRunner } from "./pages/JoinRunner";
@@ -384,6 +386,13 @@ export const App: React.FC = () => {
             CSV Explorer
           </button>
           <button
+            className={`nav-tab ${activeTab === "compare" ? "active" : ""}`}
+            onClick={() => setActiveTab("compare")}
+          >
+            <GitCompare size={15} />
+            Compare CSVs
+          </button>
+          <button
             className={`nav-tab ${activeTab === "runner" ? "active" : ""}`}
             onClick={() => setActiveTab("runner")}
           >
@@ -506,6 +515,13 @@ export const App: React.FC = () => {
           />
         </div>
 
+        <div style={{ display: activeTab === "compare" ? "block" : "none" }}>
+          <CsvCompare
+            folderPath={session.folder_path}
+            folderCsvs={folderCsvs}
+          />
+        </div>
+
         {activeTab === "runner" && (
           <JoinRunner
             workspace={workspace}
@@ -539,6 +555,7 @@ export const App: React.FC = () => {
         canDismiss={
           isSessionConfigured ||
           activeTab === "explorer" ||
+          activeTab === "compare" ||
           activeTab === "generator" ||
           activeTab === "editor"
         }

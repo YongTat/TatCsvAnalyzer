@@ -3276,6 +3276,688 @@ pub fn inspect_excel_sheet_impl(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsvDiffRow {
+    /// "added" | "removed" | "modified"
+    pub status: String,
+    pub left_row_num: Option<usize>,
+    pub right_row_num: Option<usize>,
+    pub row_key: String,
+    pub left_values: Vec<String>,
+    pub right_values: Vec<String>,
+    pub changed_col_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsvDiffPayload {
+    pub result_id: String,
+    pub left_file_name: String,
+    pub right_file_name: String,
+    pub left_row_count: usize,
+    pub right_row_count: usize,
+    pub key_columns: Vec<String>,
+    pub columns: Vec<String>,
+    pub only_in_left_columns: Vec<String>,
+    pub only_in_right_columns: Vec<String>,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    pub unchanged_count: usize,
+    pub total_diff_rows: usize,
+    pub truncated: bool,
+    pub rows: Vec<CsvDiffRow>,
+    pub duration_ms: u128,
+}
+
+/// Compares two CSV files either by one or more key columns (order-independent) or
+/// row-by-row (when `key_columns` is empty), returning exact cell-level differences
+/// and saving a full exportable diff report (CSV / Excel) in the result cache.
+pub fn compare_two_csvs_impl(
+    left_path: &str,
+    right_path: &str,
+    key_columns: &[String],
+    trim_and_ci: bool,
+    max_diff_rows: usize,
+) -> Result<CsvDiffPayload, String> {
+    let start = std::time::Instant::now();
+    let l_src = Path::new(left_path);
+    let r_src = Path::new(right_path);
+    if !l_src.is_file() {
+        return Err(format!("Baseline CSV (File A) does not exist: {}", left_path));
+    }
+    if !r_src.is_file() {
+        return Err(format!("Target CSV (File B) does not exist: {}", right_path));
+    }
+
+    let left_file_name = l_src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| left_path.to_string());
+    let right_file_name = r_src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| right_path.to_string());
+
+    let left_df = LazyCsvReader::new(l_src)
+        .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
+        .with_infer_schema_length(Some(1000))
+        .finish()
+        .map_err(|e| format!("Failed scanning File A '{}': {}", left_file_name, e))?
+        .collect()
+        .map_err(|e| format!("Failed reading File A '{}': {}", left_file_name, e))?;
+
+    let right_df = LazyCsvReader::new(r_src)
+        .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
+        .with_infer_schema_length(Some(1000))
+        .finish()
+        .map_err(|e| format!("Failed scanning File B '{}': {}", right_file_name, e))?
+        .collect()
+        .map_err(|e| format!("Failed reading File B '{}': {}", right_file_name, e))?;
+
+    let left_cols: Vec<String> = left_df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    let right_cols: Vec<String> = right_df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut right_col_by_lower: HashMap<String, String> = HashMap::new();
+    for rc in &right_cols {
+        right_col_by_lower.insert(rc.trim().to_ascii_lowercase(), rc.clone());
+    }
+
+    let mut common_left_cols: Vec<String> = Vec::new();
+    let mut common_right_cols: Vec<String> = Vec::new();
+    let mut only_in_left_columns: Vec<String> = Vec::new();
+    let mut matched_right_lowers: HashSet<String> = HashSet::new();
+
+    for lc in &left_cols {
+        let low = lc.trim().to_ascii_lowercase();
+        if let Some(rc) = right_col_by_lower.get(&low) {
+            common_left_cols.push(lc.clone());
+            common_right_cols.push(rc.clone());
+            matched_right_lowers.insert(low);
+        } else {
+            only_in_left_columns.push(lc.clone());
+        }
+    }
+
+    let only_in_right_columns: Vec<String> = right_cols
+        .iter()
+        .filter(|rc| !matched_right_lowers.contains(&rc.trim().to_ascii_lowercase()))
+        .cloned()
+        .collect();
+
+    if common_left_cols.is_empty() {
+        return Err("No matching columns found between File A and File B.".to_string());
+    }
+
+    // Resolve requested key column indices in `common_left_cols`
+    let mut key_indices: Vec<usize> = Vec::new();
+    let mut resolved_key_names: Vec<String> = Vec::new();
+    for k in key_columns {
+        let k_low = k.trim().to_ascii_lowercase();
+        if k_low.is_empty() {
+            continue;
+        }
+        let idx = common_left_cols
+            .iter()
+            .position(|c| c.trim().to_ascii_lowercase() == k_low)
+            .ok_or_else(|| {
+                format!(
+                    "Key column '{}' is not present in both File A and File B.",
+                    k
+                )
+            })?;
+        if !key_indices.contains(&idx) {
+            key_indices.push(idx);
+            resolved_key_names.push(common_left_cols[idx].clone());
+        }
+    }
+
+    let col_count = common_left_cols.len();
+    let left_row_count = left_df.height();
+    let right_row_count = right_df.height();
+
+    // Pre-extract stringified column vectors for fast row access
+    let extract_matrix = |df: &DataFrame, cols: &[String]| -> Vec<Vec<String>> {
+        let n_rows = df.height();
+        let mut mat: Vec<Vec<String>> = Vec::with_capacity(cols.len());
+        for cname in cols {
+            let mut col_vals = Vec::with_capacity(n_rows);
+            if let Ok(col_s) = df.column(cname) {
+                for r in 0..n_rows {
+                    let s = col_s
+                        .get(r)
+                        .map(any_value_to_clean_string)
+                        .unwrap_or_default();
+                    col_vals.push(s);
+                }
+            } else {
+                col_vals.resize(n_rows, String::new());
+            }
+            mat.push(col_vals);
+        }
+        mat
+    };
+
+    let left_mat = extract_matrix(&left_df, &common_left_cols);
+    let right_mat = extract_matrix(&right_df, &common_right_cols);
+
+    let norm_val = |s: &str| -> String {
+        if trim_and_ci {
+            s.trim().to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+
+    let get_row = |mat: &[Vec<String>], r: usize| -> Vec<String> {
+        (0..col_count).map(|c| mat[c][r].clone()).collect()
+    };
+
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut modified_count = 0usize;
+    let mut unchanged_count = 0usize;
+
+    let ui_cap = max_diff_rows.clamp(1, 5000);
+    let mut ui_rows: Vec<CsvDiffRow> = Vec::new();
+
+    // Full export buffers (written to Parquet so user can export full diff to CSV/Excel)
+    let mut exp_status: Vec<String> = Vec::new();
+    let mut exp_left_row: Vec<Option<i64>> = Vec::new();
+    let mut exp_right_row: Vec<Option<i64>> = Vec::new();
+    let mut exp_changed_cols: Vec<String> = Vec::new();
+    let mut exp_col_vals: Vec<Vec<String>> = vec![Vec::new(); col_count];
+
+    let mut push_diff = |status: &str,
+                         l_num: Option<usize>,
+                         r_num: Option<usize>,
+                         row_key: String,
+                         l_vals: Vec<String>,
+                         r_vals: Vec<String>,
+                         changed: Vec<usize>| {
+        exp_status.push(status.to_string());
+        exp_left_row.push(l_num.map(|n| n as i64));
+        exp_right_row.push(r_num.map(|n| n as i64));
+        let changed_names: Vec<&str> = changed
+            .iter()
+            .map(|&idx| common_left_cols[idx].as_str())
+            .collect();
+        exp_changed_cols.push(changed_names.join(", "));
+        for c in 0..col_count {
+            let cell = match status {
+                "removed" => l_vals[c].clone(),
+                "added" => r_vals[c].clone(),
+                _ => {
+                    if changed.contains(&c) {
+                        format!("{} -> {}", l_vals[c], r_vals[c])
+                    } else {
+                        r_vals[c].clone()
+                    }
+                }
+            };
+            exp_col_vals[c].push(cell);
+        }
+
+        if ui_rows.len() < ui_cap {
+            ui_rows.push(CsvDiffRow {
+                status: status.to_string(),
+                left_row_num: l_num,
+                right_row_num: r_num,
+                row_key,
+                left_values: l_vals,
+                right_values: r_vals,
+                changed_col_indices: changed,
+            });
+        }
+    };
+
+    if key_indices.is_empty() {
+        // Row-by-row comparison
+        let total = left_row_count.max(right_row_count);
+        for r in 0..total {
+            match (r < left_row_count, r < right_row_count) {
+                (true, true) => {
+                    let mut changed = Vec::new();
+                    for c in 0..col_count {
+                        if norm_val(&left_mat[c][r]) != norm_val(&right_mat[c][r]) {
+                            changed.push(c);
+                        }
+                    }
+                    if changed.is_empty() {
+                        unchanged_count += 1;
+                    } else {
+                        modified_count += 1;
+                        push_diff(
+                            "modified",
+                            Some(r + 1),
+                            Some(r + 1),
+                            format!("#{}", r + 1),
+                            get_row(&left_mat, r),
+                            get_row(&right_mat, r),
+                            changed,
+                        );
+                    }
+                }
+                (true, false) => {
+                    removed_count += 1;
+                    push_diff(
+                        "removed",
+                        Some(r + 1),
+                        None,
+                        format!("#{}", r + 1),
+                        get_row(&left_mat, r),
+                        vec![String::new(); col_count],
+                        Vec::new(),
+                    );
+                }
+                (false, true) => {
+                    added_count += 1;
+                    push_diff(
+                        "added",
+                        None,
+                        Some(r + 1),
+                        format!("#{}", r + 1),
+                        vec![String::new(); col_count],
+                        get_row(&right_mat, r),
+                        Vec::new(),
+                    );
+                }
+                (false, false) => {}
+            }
+        }
+    } else {
+        // Key-based comparison (with deterministic occurrence suffix for duplicate keys)
+        let build_key = |mat: &[Vec<String>], r: usize| -> (String, String) {
+            let norm_parts: Vec<String> = key_indices
+                .iter()
+                .map(|&ci| norm_val(&mat[ci][r]))
+                .collect();
+            let disp_parts: Vec<String> = key_indices
+                .iter()
+                .map(|&ci| mat[ci][r].clone())
+                .collect();
+            (norm_parts.join("\x1f"), disp_parts.join(" | "))
+        };
+
+        let mut right_index: HashMap<String, usize> = HashMap::with_capacity(right_row_count);
+        let mut right_occ: HashMap<String, usize> = HashMap::new();
+        let mut right_disp_keys: Vec<String> = Vec::with_capacity(right_row_count);
+        for r in 0..right_row_count {
+            let (base_k, disp_k) = build_key(&right_mat, r);
+            let occ = right_occ.entry(base_k.clone()).or_insert(0);
+            *occ += 1;
+            let unique_k = if *occ == 1 {
+                base_k
+            } else {
+                format!("{}\x1e#{}", base_k, *occ)
+            };
+            right_index.insert(unique_k, r);
+            right_disp_keys.push(disp_k);
+        }
+
+        let mut matched_right = vec![false; right_row_count];
+        let mut left_occ: HashMap<String, usize> = HashMap::new();
+
+        for l_r in 0..left_row_count {
+            let (base_k, disp_k) = build_key(&left_mat, l_r);
+            let occ = left_occ.entry(base_k.clone()).or_insert(0);
+            *occ += 1;
+            let unique_k = if *occ == 1 {
+                base_k
+            } else {
+                format!("{}\x1e#{}", base_k, *occ)
+            };
+
+            if let Some(&r_r) = right_index.get(&unique_k) {
+                matched_right[r_r] = true;
+                let mut changed = Vec::new();
+                for c in 0..col_count {
+                    if norm_val(&left_mat[c][l_r]) != norm_val(&right_mat[c][r_r]) {
+                        changed.push(c);
+                    }
+                }
+                if changed.is_empty() {
+                    unchanged_count += 1;
+                } else {
+                    modified_count += 1;
+                    push_diff(
+                        "modified",
+                        Some(l_r + 1),
+                        Some(r_r + 1),
+                        disp_k,
+                        get_row(&left_mat, l_r),
+                        get_row(&right_mat, r_r),
+                        changed,
+                    );
+                }
+            } else {
+                removed_count += 1;
+                push_diff(
+                    "removed",
+                    Some(l_r + 1),
+                    None,
+                    disp_k,
+                    get_row(&left_mat, l_r),
+                    vec![String::new(); col_count],
+                    Vec::new(),
+                );
+            }
+        }
+
+        for r_r in 0..right_row_count {
+            if !matched_right[r_r] {
+                added_count += 1;
+                push_diff(
+                    "added",
+                    None,
+                    Some(r_r + 1),
+                    right_disp_keys[r_r].clone(),
+                    vec![String::new(); col_count],
+                    get_row(&right_mat, r_r),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    // Write full diff report to Parquet cache for 1-click CSV / Excel export
+    let mut exp_cols: Vec<Column> = Vec::with_capacity(col_count + 4);
+    exp_cols.push(Series::new("__diff_status".into(), exp_status).into());
+    exp_cols.push(Series::new("__left_row".into(), exp_left_row).into());
+    exp_cols.push(Series::new("__right_row".into(), exp_right_row).into());
+    exp_cols.push(Series::new("__changed_columns".into(), exp_changed_cols).into());
+    for (c_idx, cname) in common_left_cols.iter().enumerate() {
+        exp_cols.push(
+            Series::new(cname.as_str().into(), std::mem::take(&mut exp_col_vals[c_idx])).into(),
+        );
+    }
+
+    let mut diff_df = DataFrame::new(exp_cols)
+        .map_err(|e| format!("Failed building diff DataFrame: {}", e))?;
+    let out_dir = results_dir()?;
+    let result_id = next_result_id("csv_diff");
+    let parquet_path = out_dir.join(format!("{result_id}.parquet"));
+    let file = File::create(&parquet_path).map_err(|e| {
+        format!(
+            "Failed creating diff parquet {}: {}",
+            parquet_path.display(),
+            e
+        )
+    })?;
+    ParquetWriter::new(file)
+        .finish(&mut diff_df)
+        .map_err(|e| format!("Failed writing diff parquet: {}", e))?;
+
+    if let Ok(mut guard) = result_registry().lock() {
+        guard.insert(result_id.clone(), parquet_path);
+    }
+
+    let total_diff_rows = added_count + removed_count + modified_count;
+    let truncated = total_diff_rows > ui_rows.len();
+
+    Ok(CsvDiffPayload {
+        result_id,
+        left_file_name,
+        right_file_name,
+        left_row_count,
+        right_row_count,
+        key_columns: resolved_key_names,
+        columns: common_left_cols,
+        only_in_left_columns,
+        only_in_right_columns,
+        added_count,
+        removed_count,
+        modified_count,
+        unchanged_count,
+        total_diff_rows,
+        truncated,
+        rows: ui_rows,
+        duration_ms: start.elapsed().as_millis(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderCsvDiffEntry {
+    pub file_name: String,
+    /// "identical" | "changed" | "only_left" | "only_right"
+    pub status: String,
+    pub left_path: Option<String>,
+    pub right_path: Option<String>,
+    pub left_size_bytes: Option<u64>,
+    pub right_size_bytes: Option<u64>,
+    pub left_row_count: Option<usize>,
+    pub right_row_count: Option<usize>,
+    pub added_columns: Vec<String>,
+    pub removed_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderDiffPayload {
+    pub left_folder: String,
+    pub right_folder: String,
+    pub total_files: usize,
+    pub identical_count: usize,
+    pub changed_count: usize,
+    pub only_left_count: usize,
+    pub only_right_count: usize,
+    pub entries: Vec<FolderCsvDiffEntry>,
+    pub duration_ms: u128,
+}
+
+fn files_bytes_equal(a: &Path, b: &Path, size_a: u64, size_b: u64) -> bool {
+    use std::io::Read;
+    if size_a != size_b {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = vec![0u8; 65536];
+    let mut buf_b = vec![0u8; 65536];
+    loop {
+        let Ok(na) = fa.read(&mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = fb.read(&mut buf_b) else {
+            return false;
+        };
+        if na != nb {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+        if buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+    }
+}
+
+fn fast_csv_row_count(path: &Path) -> Option<usize> {
+    let df = LazyCsvReader::new(path)
+        .with_has_header(true)
+        .with_encoding(CsvEncoding::LossyUtf8)
+        .with_infer_schema_length(Some(100))
+        .finish()
+        .ok()?
+        .select([len().alias("__cnt")])
+        .collect()
+        .ok()?;
+    df.column("__cnt")
+        .ok()?
+        .get(0)
+        .ok()?
+        .try_extract::<u64>()
+        .ok()
+        .map(|n| n as usize)
+}
+
+/// Compares all `.csv` files between two folders by filename (case-insensitive).
+/// Uses a fast streaming byte check to mark identical files without parsing them,
+/// and computes row count & header diffs for changed files.
+pub fn compare_two_folders_impl(
+    left_folder: &str,
+    right_folder: &str,
+) -> Result<FolderDiffPayload, String> {
+    let start = std::time::Instant::now();
+    let left_trimmed = left_folder.trim();
+    let right_trimmed = right_folder.trim();
+    if left_trimmed.is_empty() || right_trimmed.is_empty() {
+        return Err("Select both Folder A (Baseline) and Folder B (Target).".to_string());
+    }
+
+    let left_csvs = crate::config::list_folder_csvs_impl(left_trimmed)?;
+    let right_csvs = crate::config::list_folder_csvs_impl(right_trimmed)?;
+
+    let mut left_by_lower: HashMap<String, crate::config::FolderCsvEntry> = HashMap::new();
+    for f in left_csvs {
+        left_by_lower.insert(f.name.to_ascii_lowercase(), f);
+    }
+    let mut right_by_lower: HashMap<String, crate::config::FolderCsvEntry> = HashMap::new();
+    for f in right_csvs {
+        right_by_lower.insert(f.name.to_ascii_lowercase(), f);
+    }
+
+    let mut all_keys: Vec<String> = left_by_lower
+        .keys()
+        .chain(right_by_lower.keys())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_keys.sort();
+
+    let mut entries = Vec::with_capacity(all_keys.len());
+    let mut identical_count = 0usize;
+    let mut changed_count = 0usize;
+    let mut only_left_count = 0usize;
+    let mut only_right_count = 0usize;
+
+    for key in all_keys {
+        match (left_by_lower.get(&key), right_by_lower.get(&key)) {
+            (Some(lf), Some(rf)) => {
+                let lp = Path::new(&lf.path);
+                let rp = Path::new(&rf.path);
+                if files_bytes_equal(lp, rp, lf.size_bytes, rf.size_bytes) {
+                    identical_count += 1;
+                    entries.push(FolderCsvDiffEntry {
+                        file_name: lf.name.clone(),
+                        status: "identical".to_string(),
+                        left_path: Some(lf.path.clone()),
+                        right_path: Some(rf.path.clone()),
+                        left_size_bytes: Some(lf.size_bytes),
+                        right_size_bytes: Some(rf.size_bytes),
+                        left_row_count: None,
+                        right_row_count: None,
+                        added_columns: Vec::new(),
+                        removed_columns: Vec::new(),
+                    });
+                } else {
+                    changed_count += 1;
+                    let l_headers = crate::config::read_csv_headers(lp).unwrap_or_default();
+                    let r_headers = crate::config::read_csv_headers(rp).unwrap_or_default();
+                    let l_set: HashSet<String> =
+                        l_headers.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+                    let r_set: HashSet<String> =
+                        r_headers.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+                    let removed_columns: Vec<String> = l_headers
+                        .iter()
+                        .filter(|h| !r_set.contains(&h.trim().to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
+                    let added_columns: Vec<String> = r_headers
+                        .iter()
+                        .filter(|h| !l_set.contains(&h.trim().to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
+
+                    entries.push(FolderCsvDiffEntry {
+                        file_name: lf.name.clone(),
+                        status: "changed".to_string(),
+                        left_path: Some(lf.path.clone()),
+                        right_path: Some(rf.path.clone()),
+                        left_size_bytes: Some(lf.size_bytes),
+                        right_size_bytes: Some(rf.size_bytes),
+                        left_row_count: fast_csv_row_count(lp),
+                        right_row_count: fast_csv_row_count(rp),
+                        added_columns,
+                        removed_columns,
+                    });
+                }
+            }
+            (Some(lf), None) => {
+                only_left_count += 1;
+                entries.push(FolderCsvDiffEntry {
+                    file_name: lf.name.clone(),
+                    status: "only_left".to_string(),
+                    left_path: Some(lf.path.clone()),
+                    right_path: None,
+                    left_size_bytes: Some(lf.size_bytes),
+                    right_size_bytes: None,
+                    left_row_count: None,
+                    right_row_count: None,
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                });
+            }
+            (None, Some(rf)) => {
+                only_right_count += 1;
+                entries.push(FolderCsvDiffEntry {
+                    file_name: rf.name.clone(),
+                    status: "only_right".to_string(),
+                    left_path: None,
+                    right_path: Some(rf.path.clone()),
+                    left_size_bytes: None,
+                    right_size_bytes: Some(rf.size_bytes),
+                    left_row_count: None,
+                    right_row_count: None,
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Float changed files to the top, then missing/added files, then identical
+    let rank = |s: &str| -> u8 {
+        match s {
+            "changed" => 0,
+            "only_left" => 1,
+            "only_right" => 2,
+            _ => 3,
+        }
+    };
+    entries.sort_by(|a, b| {
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()))
+    });
+
+    Ok(FolderDiffPayload {
+        left_folder: left_trimmed.to_string(),
+        right_folder: right_trimmed.to_string(),
+        total_files: entries.len(),
+        identical_count,
+        changed_count,
+        only_left_count,
+        only_right_count,
+        entries,
+        duration_ms: start.elapsed().as_millis(),
+    })
+}
+
+
+
 
 
 

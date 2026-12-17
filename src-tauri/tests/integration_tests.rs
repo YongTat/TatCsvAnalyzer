@@ -1556,6 +1556,113 @@ fn test_excel_export_and_inspect_roundtrip() {
     assert_eq!(page.rows[0], vec!["ETCH", "350"]);
 }
 
+#[test]
+fn test_compare_two_csvs_key_and_row_modes() {
+    let tmp = tempdir().unwrap();
+    let left_path = tmp.path().join("baseline.csv");
+    let right_path = tmp.path().join("target.csv");
+
+    fs::write(
+        &left_path,
+        "EQPT_ID,STATUS,CAPACITY,ONLY_A\nE1,OK,100,x\nE2,OK,200,y\nE3,DOWN,50,z\n",
+    )
+    .unwrap();
+    // Reordered rows, E2 modified capacity, E3 removed, E4 added, extra column ONLY_B
+    fs::write(
+        &right_path,
+        "eqpt_id,capacity,status,ONLY_B\nE2,250,OK,b1\nE1,100,ok,b2\nE4,300,NEW,b3\n",
+    )
+    .unwrap();
+
+    // 1. Key-based comparison (order-independent, trim+ci enabled)
+    let key_diff = tat_csv_analyser_lib::engine::compare_two_csvs_impl(
+        left_path.to_str().unwrap(),
+        right_path.to_str().unwrap(),
+        &["EQPT_ID".to_string()],
+        true,
+        500,
+    )
+    .unwrap();
+
+    assert_eq!(key_diff.only_in_left_columns, vec!["ONLY_A"]);
+    assert_eq!(key_diff.only_in_right_columns, vec!["ONLY_B"]);
+    assert_eq!(key_diff.unchanged_count, 1); // E1 matched (OK == ok)
+    assert_eq!(key_diff.modified_count, 1); // E2 capacity 200 -> 250
+    assert_eq!(key_diff.removed_count, 1); // E3
+    assert_eq!(key_diff.added_count, 1); // E4
+    assert_eq!(key_diff.total_diff_rows, 3);
+
+    let mod_row = key_diff.rows.iter().find(|r| r.status == "modified").unwrap();
+    assert_eq!(mod_row.row_key, "E2");
+    assert_eq!(mod_row.changed_col_indices, vec![2]); // CAPACITY index in common columns
+
+    // Verify diff report exports cleanly to CSV
+    let export_csv = tmp.path().join("diff_out.csv");
+    let exported = tat_csv_analyser_lib::engine::export_result_impl(
+        &key_diff.result_id,
+        export_csv.to_str().unwrap(),
+        "csv",
+    )
+    .unwrap();
+    let content = fs::read_to_string(exported).unwrap();
+    assert!(content.contains("200 -> 250"));
+
+    // 2. Row-by-row comparison (empty key_columns)
+    let row_diff = tat_csv_analyser_lib::engine::compare_two_csvs_impl(
+        left_path.to_str().unwrap(),
+        right_path.to_str().unwrap(),
+        &[],
+        true,
+        500,
+    )
+    .unwrap();
+    assert_eq!(row_diff.modified_count, 3);
+    assert_eq!(row_diff.unchanged_count, 0);
+}
+
+#[test]
+fn test_compare_two_folders_identical_changed_and_missing() {
+    let tmp = tempdir().unwrap();
+    let dir_a = tmp.path().join("run_a");
+    let dir_b = tmp.path().join("run_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    // Identical file
+    fs::write(dir_a.join("same.csv"), "ID,VAL\n1,10\n2,20\n").unwrap();
+    fs::write(dir_b.join("same.csv"), "ID,VAL\n1,10\n2,20\n").unwrap();
+
+    // Changed file (extra row + added/removed column)
+    fs::write(dir_a.join("metrics.csv"), "ID,OLD_COL,VAL\n1,a,10\n").unwrap();
+    fs::write(dir_b.join("metrics.csv"), "ID,VAL,NEW_COL\n1,15,x\n2,25,y\n").unwrap();
+
+    // Only in A & Only in B
+    fs::write(dir_a.join("removed_tbl.csv"), "ID\n1\n").unwrap();
+    fs::write(dir_b.join("added_tbl.csv"), "ID\n9\n").unwrap();
+
+    let res = tat_csv_analyser_lib::engine::compare_two_folders_impl(
+        dir_a.to_str().unwrap(),
+        dir_b.to_str().unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(res.total_files, 4);
+    assert_eq!(res.changed_count, 1);
+    assert_eq!(res.identical_count, 1);
+    assert_eq!(res.only_left_count, 1);
+    assert_eq!(res.only_right_count, 1);
+
+    // Changed file floats to the top
+    assert_eq!(res.entries[0].file_name, "metrics.csv");
+    assert_eq!(res.entries[0].status, "changed");
+    assert_eq!(res.entries[0].left_row_count, Some(1));
+    assert_eq!(res.entries[0].right_row_count, Some(2));
+    assert_eq!(res.entries[0].removed_columns, vec!["OLD_COL"]);
+    assert_eq!(res.entries[0].added_columns, vec!["NEW_COL"]);
+}
+
+
+
 
 
 

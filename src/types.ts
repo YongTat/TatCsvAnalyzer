@@ -290,4 +290,65 @@ export interface ConcatCsvResultPayload {
   per_file_rows: ConcatFileRowCount[];
 }
 
-export type ActiveTab = "precheck" | "explorer" | "runner" | "editor" | "generator";
+export interface CsvDiffRow {
+  status: "added" | "removed" | "modified";
+  left_row_num: number | null;
+  right_row_num: number | null;
+  row_key: string;
+  left_values: string[];
+  right_values: string[];
+  changed_col_indices: number[];
+}
+
+export interface CsvDiffPayload {
+  result_id: string;
+  left_file_name: string;
+  right_file_name: string;
+  left_row_count: number;
+  right_row_count: number;
+  key_columns: string[];
+  columns: string[];
+  only_in_left_columns: string[];
+  only_in_right_columns: string[];
+  added_count: number;
+  removed_count: number;
+  modified_count: number;
+  unchanged_count: number;
+  total_diff_rows: number;
+  truncated: boolean;
+  rows: CsvDiffRow[];
+  duration_ms: number;
+}
+
+export interface FolderCsvDiffEntry {
+  file_name: string;
+  status: "identical" | "changed" | "only_left" | "only_right";
+  left_path: string | null;
+  right_path: string | null;
+  left_size_bytes: number | null;
+  right_size_bytes: number | null;
+  left_row_count: number | null;
+  right_row_count: number | null;
+  added_columns: string[];
+  removed_columns: string[];
+}
+
+export interface FolderDiffPayload {
+  left_folder: string;
+  right_folder: string;
+  total_files: number;
+  identical_count: number;
+  changed_count: number;
+  only_left_count: number;
+  only_right_count: number;
+  entries: FolderCsvDiffEntry[];
+  duration_ms: number;
+}
+
+export type ActiveTab =
+  | "precheck"
+  | "explorer"
+  | "compare"
+  | "runner"
+  | "editor"
+  | "generator";
