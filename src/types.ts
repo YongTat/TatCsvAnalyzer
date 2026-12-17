@@ -251,4 +251,12 @@ export interface DuplicateCheckPayload {
   top_duplicates: DuplicateKeyGroup[];
 }
 
+export interface SqlQueryResultPayload {
+  result_id: string;
+  row_count: number;
+  columns: string[];
+  duration_ms: number;
+  registered_tables: string[];
+}
+
 export type ActiveTab = "precheck" | "explorer" | "runner" | "editor" | "generator";

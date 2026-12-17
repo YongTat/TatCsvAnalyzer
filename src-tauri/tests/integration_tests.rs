@@ -1024,4 +1024,48 @@ fn test_multi_column_pivot_rows_series_metrics_and_filters() {
     assert!((res.matrix[1][1] - 15.0).abs() < 1e-6);
 }
 
+#[test]
+fn test_explorer_sql_single_and_cross_csv_join() {
+    let tmp = tempdir().unwrap();
+    let eqpt_path = tmp.path().join("equipment.csv");
+    let avail_path = tmp.path().join("availability.csv");
+    fs::write(
+        &eqpt_path,
+        "eqpt_id,group_name,capacity\nE1,ETCH,100\nE2,ETCH,200\nE3,LITHO,150\n",
+    )
+    .unwrap();
+    fs::write(&avail_path, "eqpt_id,uptime\nE1,99.5\nE3,95.0\n").unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(eqpt_path.to_str().unwrap()).unwrap();
+
+    // 1. Single-CSV SQL aggregation using `data`
+    let agg = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "equipment",
+        tmp.path().to_str(),
+        "SELECT group_name, SUM(capacity) AS total_cap FROM data GROUP BY group_name ORDER BY total_cap DESC",
+    )
+    .unwrap();
+    assert_eq!(agg.row_count, 2);
+    assert_eq!(agg.columns, vec!["group_name", "total_cap"]);
+
+    // 2. Ad-hoc cross-CSV SQL LEFT JOIN referencing `availability` in the same folder
+    let joined = tat_csv_analyser_lib::engine::run_explorer_sql_impl(
+        &profile.result_id,
+        "equipment",
+        tmp.path().to_str(),
+        "SELECT e.eqpt_id, a.uptime FROM equipment e LEFT JOIN availability a ON e.eqpt_id = a.eqpt_id WHERE a.uptime IS NULL",
+    )
+    .unwrap();
+    assert_eq!(joined.row_count, 1);
+    assert!(joined
+        .registered_tables
+        .iter()
+        .any(|t| t == "availability"));
+    let page = tat_csv_analyser_lib::engine::get_result_page_impl(&joined.result_id, 0, 10).unwrap();
+    assert_eq!(page.rows[0][0], "E2");
+}
+
+
 

@@ -1914,3 +1914,114 @@ pub fn get_filtered_result_page_impl(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlQueryResultPayload {
+    pub result_id: String,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+    pub duration_ms: u128,
+    pub registered_tables: Vec<String>,
+}
+
+/// Runs an ad-hoc Polars SQL query against the currently loaded CSV in CSV Explorer
+/// (registered as both `data` and its filename stem), plus any other CSVs in the
+/// working folder referenced by stem in the query.
+pub fn run_explorer_sql_impl(
+    result_id: &str,
+    primary_table_name: &str,
+    folder_path: Option<&str>,
+    sql: &str,
+) -> Result<SqlQueryResultPayload, String> {
+    let start = std::time::Instant::now();
+    let trimmed_sql = sql.trim().trim_end_matches(';').trim();
+    if trimmed_sql.is_empty() {
+        return Err("Enter a SQL query to run.".to_string());
+    }
+
+    let path = lookup_result_path(result_id)?;
+    let mut ctx = polars::sql::SQLContext::new();
+    let mut registered_tables: Vec<String> = Vec::new();
+    let mut registered_lower: HashSet<String> = HashSet::new();
+
+    // Register primary loaded CSV as `data`
+    let lf_data = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning loaded CSV '{}': {}", result_id, e))?;
+    ctx.register("data", lf_data);
+    registered_tables.push("data".to_string());
+    registered_lower.insert("data".to_string());
+
+    // Also register under its filename stem (e.g. equipment_info)
+    let stem_clean = primary_table_name.trim().trim_end_matches(".csv").trim();
+    if !stem_clean.is_empty() && !registered_lower.contains(&stem_clean.to_ascii_lowercase()) {
+        let lf_stem = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+            .map_err(|e| format!("Failed scanning loaded CSV '{}': {}", result_id, e))?;
+        ctx.register(stem_clean, lf_stem);
+        registered_tables.push(stem_clean.to_string());
+        registered_lower.insert(stem_clean.to_ascii_lowercase());
+    }
+
+    // Lazily register any other working-folder CSVs mentioned in the SQL query
+    if let Some(folder) = folder_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let sql_lower = trimmed_sql.to_ascii_lowercase();
+        if let Ok(entries) = crate::config::list_folder_csvs_impl(folder) {
+            for entry in entries {
+                let st_lower = entry.stem.to_ascii_lowercase();
+                if registered_lower.contains(&st_lower) {
+                    continue;
+                }
+                if sql_lower.contains(&st_lower) {
+                    if let Ok(other_lf) = LazyCsvReader::new(&entry.path)
+                        .with_has_header(true)
+                        .with_infer_schema_length(Some(1000))
+                        .finish()
+                    {
+                        ctx.register(&entry.stem, other_lf);
+                        registered_tables.push(entry.stem.clone());
+                        registered_lower.insert(st_lower);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut df = ctx
+        .execute(trimmed_sql)
+        .map_err(|e| format!("SQL error: {}", e))?
+        .collect()
+        .map_err(|e| format!("Failed executing SQL query: {}", e))?;
+
+    let out_dir = results_dir()?;
+    let out_result_id = next_result_id("sql_query");
+    let parquet_path = out_dir.join(format!("{out_result_id}.parquet"));
+    let file = File::create(&parquet_path).map_err(|e| {
+        format!(
+            "Failed creating SQL result parquet {}: {}",
+            parquet_path.display(),
+            e
+        )
+    })?;
+    ParquetWriter::new(file)
+        .finish(&mut df)
+        .map_err(|e| format!("Failed writing SQL result parquet: {}", e))?;
+
+    if let Ok(mut guard) = result_registry().lock() {
+        guard.insert(out_result_id.clone(), parquet_path);
+    }
+
+    let columns: Vec<String> = df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    let row_count = df.height();
+
+    Ok(SqlQueryResultPayload {
+        result_id: out_result_id,
+        row_count,
+        columns,
+        duration_ms: start.elapsed().as_millis(),
+        registered_tables,
+    })
+}
+
+

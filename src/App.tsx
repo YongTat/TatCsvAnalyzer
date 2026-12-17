@@ -37,17 +37,47 @@ function fileBaseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+const LAST_SESSION_STORAGE_KEY = "tat_csv_analyser_last_session_v1";
+
+function loadSavedSession(): SessionContext {
+  try {
+    const raw = window.localStorage.getItem(LAST_SESSION_STORAGE_KEY);
+    if (!raw) {
+      return { active_file_set: null, folder_path: null, slot_files: {} };
+    }
+    const parsed = JSON.parse(raw) as Partial<SessionContext>;
+    return {
+      active_file_set:
+        typeof parsed.active_file_set === "string"
+          ? parsed.active_file_set
+          : null,
+      folder_path:
+        typeof parsed.folder_path === "string" ? parsed.folder_path : null,
+      slot_files:
+        parsed.slot_files && typeof parsed.slot_files === "object"
+          ? (parsed.slot_files as Record<string, string>)
+          : {},
+    };
+  } catch {
+    return { active_file_set: null, folder_path: null, slot_files: {} };
+  }
+}
+
+function saveSession(next: SessionContext): void {
+  try {
+    window.localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>("precheck");
   const [workspace, setWorkspace] = useState<WorkspaceConfigPayload | null>(
     null
   );
   const [configError, setConfigError] = useState<string | null>(null);
-  const [session, setSession] = useState<SessionContext>({
-    active_file_set: null,
-    folder_path: null,
-    slot_files: {},
-  });
+  const [session, setSession] = useState<SessionContext>(loadSavedSession);
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
 
@@ -324,12 +354,12 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === "explorer" && (
+        <div style={{ display: activeTab === "explorer" ? "block" : "none" }}>
           <CsvExplorer
             folderPath={session.folder_path}
             folderCsvs={folderCsvs}
           />
-        )}
+        </div>
 
         {activeTab === "runner" && (
           <JoinRunner
@@ -373,6 +403,7 @@ export const App: React.FC = () => {
         onConfigReload={loadConfig}
         onConfirm={(nextSession) => {
           setSession(nextSession);
+          saveSession(nextSession);
           setPromptOpen(false);
         }}
         onClose={() => setPromptOpen(false)}

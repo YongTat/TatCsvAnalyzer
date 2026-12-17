@@ -1,26 +1,30 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Code2,
   Download,
   FileSearch,
   Filter,
   FolderOpen,
   KeyRound,
+  Play,
   RefreshCw,
   Table2,
   X,
 } from "lucide-react";
 import { ResultPivotView } from "../components/ResultPivotView";
+import { SearchableSelect } from "../components/SearchableSelect";
 import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
 import {
   DuplicateCheckPayload,
   FolderCsvEntry,
   PreviewPage,
   SingleCsvProfilePayload,
+  SqlQueryResultPayload,
 } from "../types";
 
 interface CsvExplorerProps {
@@ -44,7 +48,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const [subTab, setSubTab] = useState<"preview" | "pivot" | "profile">(
+  const [subTab, setSubTab] = useState<"preview" | "pivot" | "sql" | "profile">(
     "preview"
   );
 
@@ -72,6 +76,17 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   const [dupResult, setDupResult] = useState<DuplicateCheckPayload | null>(
     null
   );
+
+  // Ad-hoc Polars SQL Query state
+  const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [sqlText, setSqlText] = useState<string>("SELECT * FROM data LIMIT 100");
+  const [sqlRunning, setSqlRunning] = useState<boolean>(false);
+  const [sqlError, setSqlError] = useState<string | null>(null);
+  const [sqlResult, setSqlResult] = useState<SqlQueryResultPayload | null>(null);
+  const [sqlPage, setSqlPage] = useState<PreviewPage | null>(null);
+  const [sqlPageLoading, setSqlPageLoading] = useState<boolean>(false);
+  const [sqlPageLimit, setSqlPageLimit] = useState<number>(100);
+  const [sqlViewMode, setSqlViewMode] = useState<"table" | "pivot">("table");
 
   const loadPage = useCallback(
     async (
@@ -109,6 +124,9 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       setStatusMsg(null);
       setDupResult(null);
       setDupKeyCols([]);
+      setSqlResult(null);
+      setSqlPage(null);
+      setSqlError(null);
       const emptyFilter = { col: "", val: "", nullsOnly: false };
       setFilterCol("");
       setFilterVal("");
@@ -229,6 +247,88 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     }
   };
 
+  const loadSqlPage = useCallback(
+    async (resId: string, offset: number, limit: number) => {
+      setSqlPageLoading(true);
+      try {
+        const nextPage = await invoke<PreviewPage>("get_result_page", {
+          resultId: resId,
+          offset,
+          limit,
+        });
+        setSqlPage(nextPage);
+      } catch (err) {
+        setSqlError(String(err));
+      } finally {
+        setSqlPageLoading(false);
+      }
+    },
+    []
+  );
+
+  const handleRunSql = async (overrideSql?: string) => {
+    if (!profile) return;
+    const query = (overrideSql ?? sqlText).trim();
+    if (!query) return;
+    setSqlRunning(true);
+    setSqlError(null);
+    try {
+      const stem = profile.file_name.replace(/\.csv$/i, "");
+      const res = await invoke<SqlQueryResultPayload>("run_explorer_sql", {
+        resultId: profile.result_id,
+        primaryTableName: stem,
+        folderPath: folderPath ?? null,
+        sql: query,
+      });
+      setSqlResult(res);
+      setSqlViewMode("table");
+      await loadSqlPage(res.result_id, 0, sqlPageLimit);
+    } catch (err) {
+      setSqlError(String(err));
+      setSqlResult(null);
+      setSqlPage(null);
+    } finally {
+      setSqlRunning(false);
+    }
+  };
+
+  const insertIntoSql = (snippet: string) => {
+    const el = sqlTextareaRef.current;
+    if (!el) {
+      setSqlText((prev) => (prev ? `${prev} ${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? sqlText.length;
+    const end = el.selectionEnd ?? sqlText.length;
+    const next = sqlText.slice(0, start) + snippet + sqlText.slice(end);
+    setSqlText(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + snippet.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const handleExportSql = async (format: "csv" | "parquet") => {
+    if (!sqlResult) return;
+    const dest = await save({
+      title: `Export SQL Result as ${format.toUpperCase()}`,
+      defaultPath: `sql_query_result.${format}`,
+      filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
+    if (!dest) return;
+    try {
+      const savedPath = await invoke<string>("export_result", {
+        resultId: sqlResult.result_id,
+        destinationPath: dest,
+        format,
+      });
+      setStatusMsg(`Exported SQL result to ${savedPath}`);
+    } catch (err) {
+      setSqlError(String(err));
+    }
+  };
+
   const colsWithIssuesCount = useMemo(() => {
     if (!profile) return 0;
     return profile.profiles.filter((p) => p.null_count > 0 || p.blank_count > 0)
@@ -300,35 +400,33 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
             <label className="field-label">
               Select CSV from Working Folder ({folderCsvs.length})
             </label>
-            <select
-              className="select"
+            <SearchableSelect
+              options={folderCsvs.map((f) => ({
+                value: f.path,
+                label: f.name,
+                meta: formatBytes(f.size_bytes),
+              }))}
               value={
                 folderCsvs.some((f) => f.path === selectedPath)
                   ? selectedPath
                   : ""
               }
-              onChange={(e) => {
-                const val = e.target.value;
+              onChange={(val) => {
                 if (val) {
                   setSelectedPath(val);
                   runInspect(val);
                 }
               }}
               disabled={inspecting || folderCsvs.length === 0}
-            >
-              <option value="">
-                {folderCsvs.length > 0
-                  ? "-- Pick a CSV to inspect --"
+              placeholder={
+                folderCsvs.length > 0
+                  ? "-- Pick or search a CSV to inspect --"
                   : folderPath
                     ? "No CSV files found in working folder"
-                    : "Select a working folder or click Browse Any CSV"}
-              </option>
-              {folderCsvs.map((f) => (
-                <option key={f.path} value={f.path}>
-                  {f.name} ({formatBytes(f.size_bytes)})
-                </option>
-              ))}
-            </select>
+                    : "Select a working folder or click Browse Any CSV"
+              }
+              searchPlaceholder="Type to search CSV file name..."
+            />
           </div>
 
           <button
@@ -439,6 +537,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                 >
                   <BarChart3 size={14} />
                   Pivot Chart &amp; Table
+                </button>
+                <button
+                  className={`btn btn-sm ${subTab === "sql" ? "btn-primary" : ""}`}
+                  onClick={() => setSubTab("sql")}
+                >
+                  <Code2 size={14} />
+                  SQL Query
                 </button>
                 <button
                   className={`btn btn-sm ${subTab === "profile" ? "btn-primary" : ""}`}
@@ -554,6 +659,212 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                 resultId={profile.result_id}
                 columns={profile.columns}
               />
+            )}
+
+            {/* SUB-TAB 3: AD-HOC POLARS SQL QUERY */}
+            {subTab === "sql" && (
+              <div className="stack">
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    background: "rgba(15, 23, 42, 0.45)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div
+                    className="row-flex"
+                    style={{
+                      justifyContent: "space-between",
+                      marginBottom: 8,
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      Query table <span className="mono">data</span> or{" "}
+                      <span className="mono">
+                        {profile.file_name.replace(/\.csv$/i, "")}
+                      </span>{" "}
+                      (you can also <span className="mono">JOIN</span> other
+                      CSVs in your working folder by filename stem). Press{" "}
+                      <span className="mono">Ctrl+Enter</span> to run.
+                    </div>
+                    <div className="row-flex" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          const q = "SELECT * FROM data LIMIT 100";
+                          setSqlText(q);
+                          handleRunSql(q);
+                        }}
+                      >
+                        Top 100
+                      </button>
+                      {profile.columns.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const c0 = profile.columns[0];
+                              const q = `SELECT "${c0}", COUNT(*) AS row_count\nFROM data\nGROUP BY "${c0}"\nORDER BY row_count DESC\nLIMIT 50`;
+                              setSqlText(q);
+                              handleRunSql(q);
+                            }}
+                          >
+                            Group Count
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const c0 = profile.columns[0];
+                              const q = `SELECT *\nFROM data\nWHERE "${c0}" IS NULL\nLIMIT 100`;
+                              setSqlText(q);
+                              handleRunSql(q);
+                            }}
+                          >
+                            Find Nulls
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={sqlRunning || !sqlText.trim()}
+                        onClick={() => handleRunSql()}
+                      >
+                        <Play size={13} />
+                        {sqlRunning ? "Running…" : "Run SQL"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Clickable column chips for quick insertion */}
+                  <div
+                    className="row-flex"
+                    style={{
+                      flexWrap: "wrap",
+                      gap: 5,
+                      marginBottom: 8,
+                      maxHeight: 74,
+                      overflowY: "auto",
+                    }}
+                  >
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      Columns (click to insert):
+                    </span>
+                    {profile.columns.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className="chip mono"
+                        style={{
+                          cursor: "pointer",
+                          fontSize: 11,
+                          padding: "2px 7px",
+                          color: "var(--text)",
+                        }}
+                        onClick={() => insertIntoSql(c)}
+                        title={`Insert ${c}`}
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </div>
+
+                  <textarea
+                    ref={sqlTextareaRef}
+                    className="textarea mono"
+                    rows={5}
+                    value={sqlText}
+                    onChange={(e) => setSqlText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        handleRunSql();
+                      }
+                    }}
+                    placeholder="SELECT * FROM data WHERE ... LIMIT 100"
+                  />
+                </div>
+
+                {sqlError && <div className="alert alert-err">{sqlError}</div>}
+
+                {sqlResult && (
+                  <div className="stack">
+                    <div
+                      className="row-flex"
+                      style={{
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 8,
+                      }}
+                    >
+                      <div className="row-flex" style={{ gap: 8 }}>
+                        <span className="badge badge-ok">
+                          {sqlResult.row_count.toLocaleString()} rows ×{" "}
+                          {sqlResult.columns.length} cols
+                        </span>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {sqlResult.duration_ms} ms · Tables:{" "}
+                          <span className="mono">
+                            {sqlResult.registered_tables.join(", ")}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="row-flex" style={{ gap: 6 }}>
+                        <button
+                          className={`btn btn-sm ${sqlViewMode === "table" ? "btn-primary" : ""}`}
+                          onClick={() => setSqlViewMode("table")}
+                        >
+                          <Table2 size={13} />
+                          Table
+                        </button>
+                        <button
+                          className={`btn btn-sm ${sqlViewMode === "pivot" ? "btn-primary" : ""}`}
+                          onClick={() => setSqlViewMode("pivot")}
+                        >
+                          <BarChart3 size={13} />
+                          Pivot Result
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => handleExportSql("csv")}
+                        >
+                          <Download size={13} />
+                          Export CSV
+                        </button>
+                      </div>
+                    </div>
+
+                    {sqlViewMode === "table" ? (
+                      <VirtualPreviewTable
+                        page={sqlPage}
+                        loading={sqlPageLoading}
+                        onPageChange={(nextOffset) =>
+                          loadSqlPage(
+                            sqlResult.result_id,
+                            nextOffset,
+                            sqlPageLimit
+                          )
+                        }
+                        onLimitChange={(nextLimit) => {
+                          setSqlPageLimit(nextLimit);
+                          loadSqlPage(sqlResult.result_id, 0, nextLimit);
+                        }}
+                      />
+                    ) : (
+                      <ResultPivotView
+                        resultId={sqlResult.result_id}
+                        columns={sqlResult.columns}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             {/* SUB-TAB 3: COLUMN PROFILE & COMPOSITE DUPLICATE CHECKER */}

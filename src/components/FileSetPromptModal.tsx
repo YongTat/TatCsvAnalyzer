@@ -19,6 +19,7 @@ import {
   SessionContext,
   SlotSpec,
 } from "../types";
+import { SearchableSelect } from "./SearchableSelect";
 
 interface FileSetPromptModalProps {
   isOpen: boolean;
@@ -313,23 +314,22 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           {folderCsvs.length > 0 && (
-            <select
-              className="select mono"
+            <SearchableSelect
+              options={folderCsvs.map((f) => ({
+                value: f.path,
+                label: f.name,
+                meta: formatBytes(f.size_bytes),
+              }))}
               value={matchingFolderCsv ? matchingFolderCsv.path : ""}
-              onChange={(e) => {
-                if (e.target.value) {
-                  setSlotFiles((prev) => ({ ...prev, [key]: e.target.value }));
+              onChange={(val) => {
+                if (val) {
+                  setSlotFiles((prev) => ({ ...prev, [key]: val }));
                   setError(null);
                 }
               }}
-            >
-              <option value="">-- Select from folder CSVs --</option>
-              {folderCsvs.map((f) => (
-                <option key={f.path} value={f.path}>
-                  {f.name} ({formatBytes(f.size_bytes)})
-                </option>
-              ))}
-            </select>
+              placeholder="-- Select or search folder CSVs --"
+              searchPlaceholder="Search CSV file name..."
+            />
           )}
           <input
             className="input mono"

@@ -11,8 +11,9 @@ use engine::{
     cache_csv_to_parquet_impl, check_csv_duplicates_impl, execute_join_pipeline_with_folder_impl,
     export_result_impl, get_filtered_result_page_impl, get_result_chart_data_impl,
     get_result_multi_pivot_data_impl, get_result_page_impl, get_result_pivot_data_impl,
-    inspect_single_csv_impl, ChartSeriesPayload, DuplicateCheckPayload, MultiPivotPayload,
-    PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage, SingleCsvProfilePayload,
+    inspect_single_csv_impl, run_explorer_sql_impl, ChartSeriesPayload, DuplicateCheckPayload,
+    MultiPivotPayload, PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage,
+    SingleCsvProfilePayload, SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -339,6 +340,20 @@ async fn get_result_multi_pivot_data(
         .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn run_explorer_sql(
+    result_id: String,
+    primary_table_name: String,
+    folder_path: Option<String>,
+    sql: String,
+) -> Result<SqlQueryResultPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_explorer_sql_impl(&result_id, &primary_table_name, folder_path.as_deref(), &sql)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -360,6 +375,7 @@ pub fn run() {
             get_result_multi_pivot_data,
             inspect_single_csv,
             check_csv_duplicates,
+            run_explorer_sql,
             export_result,
             generate_rule_from_sql,
             generate_rule_chain_from_sql,
