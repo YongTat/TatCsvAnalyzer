@@ -14,6 +14,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import appLogo from "./assets/logo.png";
 import { FileSetEditorModal } from "./components/FileSetEditorModal";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
 import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
@@ -325,9 +326,13 @@ export const App: React.FC = () => {
           data-tauri-drag-region
           onDoubleClick={handleToggleMaximize}
         >
-          <div className="brand-badge" data-tauri-drag-region>
-            TAT
-          </div>
+          <img
+            src={appLogo}
+            alt="TatCsvAnalyser logo"
+            className="brand-logo"
+            data-tauri-drag-region
+            draggable={false}
+          />
           <div data-tauri-drag-region>
             <h1 data-tauri-drag-region>TatCsvAnalyser</h1>
             <div className="brand-sub" data-tauri-drag-region>
