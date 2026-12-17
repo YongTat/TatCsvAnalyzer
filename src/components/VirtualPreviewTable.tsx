@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, ChevronLeft, ChevronRight, Maximize2 } from "lucide-react";
 import { PreviewPage } from "../types";
+import { SearchableSelect } from "./SearchableSelect";
 
 interface VirtualPreviewTableProps {
   page: PreviewPage | null;
@@ -37,6 +38,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
 
   const rows = page?.rows ?? [];
   const columns = page?.columns ?? [];
@@ -47,16 +49,21 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     key: string;
     preview: string;
   } | null>(null);
+  const [flashedColIdx, setFlashedColIdx] = useState<number | null>(null);
 
   // Reset manual column widths when switching to a table with different columns
   useEffect(() => {
     setCustomWidths({});
+    setFlashedColIdx(null);
   }, [columnsKey]);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
       }
     };
   }, []);
@@ -71,9 +78,29 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     [columns, customWidths, autoWidths]
   );
 
+  const colOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let acc = 0;
+    for (const w of colWidths) {
+      offsets.push(acc);
+      acc += w;
+    }
+    return offsets;
+  }, [colWidths]);
+
   const totalTableWidth = useMemo(
     () => Math.max(colWidths.reduce((sum, w) => sum + w, 0), 200),
     [colWidths]
+  );
+
+  const columnJumpOptions = useMemo(
+    () =>
+      columns.map((c, idx) => ({
+        value: String(idx),
+        label: c,
+        meta: `#${idx + 1}`,
+      })),
+    [columns]
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -82,6 +109,33 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     estimateSize: () => 32,
     overscan: 12,
   });
+
+  const handleJumpToColumn = (rawIdx: string) => {
+    const idx = Number(rawIdx);
+    if (!Number.isFinite(idx) || idx < 0 || idx >= columns.length) return;
+    const scroller = scrollRef.current;
+    if (scroller) {
+      const targetLeft = Math.max(0, (colOffsets[idx] ?? 0) - 24);
+      scroller.scrollTo({ left: targetLeft, behavior: "smooth" });
+    }
+    setFlashedColIdx(idx);
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashedColIdx(null);
+    }, 1800);
+  };
+
+  const handleTableWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.shiftKey && Math.abs(e.deltaY) > 0) {
+      const scroller = scrollRef.current;
+      if (scroller && scroller.scrollWidth > scroller.clientWidth) {
+        e.preventDefault();
+        scroller.scrollLeft += e.deltaY;
+      }
+    }
+  };
 
   const handleCopyText = async (text: string, cellKey: string) => {
     try {
@@ -161,7 +215,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
           gap: 8,
         }}
       >
-        <div className="row-flex" style={{ gap: 10 }}>
+        <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
           <div className="muted" style={{ fontSize: 12 }}>
             Showing <strong>{startRow.toLocaleString()}</strong>–
             <strong>{endRow.toLocaleString()}</strong> of{" "}
@@ -179,12 +233,26 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             </span>
           ) : (
             <span className="muted" style={{ fontSize: 11 }}>
-              Click any cell to copy · Drag header edge to resize
+              Click cell to copy · Shift+Scroll for horizontal · Drag edge to
+              resize
             </span>
           )}
         </div>
 
-        <div className="row-flex">
+        <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
+          {columns.length > 4 && (
+            <div style={{ width: 190 }}>
+              <SearchableSelect
+                options={columnJumpOptions}
+                value=""
+                onChange={handleJumpToColumn}
+                placeholder="Jump to column…"
+                searchPlaceholder="Search column name..."
+                emptyMessage="No matching columns"
+              />
+            </div>
+          )}
+
           {hasCustomWidths && (
             <button
               type="button"
@@ -233,13 +301,18 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
       </div>
 
       <div className="vtable-wrap">
-        <div ref={scrollRef} className="vtable-scroll">
+        <div
+          ref={scrollRef}
+          className="vtable-scroll"
+          onWheel={handleTableWheel}
+        >
           <div style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}>
             <div className="vtable-header">
               {columns.map((colName, cIdx) => {
                 const w = colWidths[cIdx] ?? 140;
                 const hdrKey = `hdr:${cIdx}`;
                 const isCopied = copiedCell?.key === hdrKey;
+                const isFlashed = flashedColIdx === cIdx;
                 return (
                   <div
                     key={`${colName}-${cIdx}`}
@@ -252,10 +325,14 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                       position: "relative",
                       cursor: "pointer",
                       userSelect: "none",
-                      background: isCopied
-                        ? "rgba(56, 189, 248, 0.22)"
+                      background:
+                        isCopied || isFlashed
+                          ? "rgba(56, 189, 248, 0.28)"
+                          : undefined,
+                      boxShadow: isFlashed
+                        ? "inset 0 -2px 0 #38bdf8"
                         : undefined,
-                      transition: "background 0.15s ease",
+                      transition: "background 0.2s ease",
                     }}
                   >
                     <span

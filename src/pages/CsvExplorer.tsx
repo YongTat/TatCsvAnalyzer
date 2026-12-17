@@ -622,19 +622,20 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                   }}
                 >
                   <Filter size={14} color="#38bdf8" />
-                  <select
-                    className="select"
-                    style={{ width: 200 }}
-                    value={filterCol}
-                    onChange={(e) => setFilterCol(e.target.value)}
-                  >
-                    <option value="">Filter column…</option>
-                    {profile.columns.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
+                  <div style={{ width: 220 }}>
+                    <SearchableSelect
+                      options={profile.columns.map((c, idx) => ({
+                        value: c,
+                        label: c,
+                        meta: `#${idx + 1}`,
+                      }))}
+                      value={filterCol}
+                      onChange={(val) => setFilterCol(val)}
+                      placeholder="Filter column…"
+                      searchPlaceholder="Search column name..."
+                      emptyMessage="No matching columns"
+                    />
+                  </div>
 
                   <input
                     className="input"
