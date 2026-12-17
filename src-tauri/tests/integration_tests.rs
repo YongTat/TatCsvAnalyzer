@@ -1218,6 +1218,105 @@ fn test_delete_file_set_impl() {
     assert!(!after.file_sets.file_sets.contains_key("TempSet"));
 }
 
+#[test]
+fn test_auto_bootstrap_empty_config_dir() {
+    let tmp = tempdir().unwrap();
+    let fresh_cfg = tmp.path().join("brand_new_config");
+    assert!(!fresh_cfg.exists());
+
+    let loaded =
+        tat_csv_analyser_lib::config::load_workspace_config_from_dir(fresh_cfg.to_str()).unwrap();
+    assert!(fresh_cfg.join("file_sets.json").is_file());
+    assert!(fresh_cfg.join("join_rules.json").is_file());
+    assert!(loaded.file_sets.file_sets.is_empty());
+    assert!(loaded.join_rules.is_empty());
+}
+
+#[test]
+fn test_import_config_bundle_and_rules() {
+    let tmp = tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let _ = tat_csv_analyser_lib::config::load_workspace_config_from_dir(cfg_dir.to_str()).unwrap();
+
+    // 1. Import a full config bundle containing both file_sets and join_rules
+    let bundle_path = tmp.path().join("shared_bundle.json");
+    let bundle_json = r#"{
+  "version": 2,
+  "file_sets": {
+    "AlphaSet": {
+      "description": "Shared alpha file set",
+      "slots": {
+        "orders": { "required_columns": ["order_id"] },
+        "items": { "required_columns": ["order_id", "sku"] }
+      }
+    }
+  },
+  "join_rules": [
+    {
+      "name": "check_orders_items",
+      "group": "Order Checks",
+      "description": "Verify orders match items",
+      "left": { "file_set": "AlphaSet", "slot": "orders", "alias": "o" },
+      "right": { "file_set": "AlphaSet", "slot": "items", "alias": "i" },
+      "keys": [{ "left": "order_id", "right": "order_id", "trim": true, "case_insensitive": false }],
+      "join_type": "left",
+      "select_columns": { "left": [], "right": [] },
+      "precheck": {
+        "check_missing_columns": true,
+        "flag_unmatched_left_keys": true,
+        "flag_duplicate_right_keys": true,
+        "sample_limit": 25
+      },
+      "save_as": null
+    }
+  ]
+}"#;
+    fs::write(&bundle_path, bundle_json).unwrap();
+
+    let summary = tat_csv_analyser_lib::sql_converter::import_config_json_impl(
+        cfg_dir.to_str(),
+        bundle_path.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary.file_sets_imported, 1);
+    assert_eq!(summary.rules_imported, 1);
+
+    // 2. Import a single standalone rule JSON
+    let single_rule_path = tmp.path().join("single_rule.json");
+    let single_rule_json = r#"{
+  "name": "check_orders_items_inner",
+  "group": "Order Checks",
+  "description": "Inner join check",
+  "left": { "file_set": "AlphaSet", "slot": "orders", "alias": "o" },
+  "right": { "file_set": "AlphaSet", "slot": "items", "alias": "i" },
+  "keys": [{ "left": "order_id", "right": "order_id", "trim": true, "case_insensitive": false }],
+  "join_type": "inner",
+  "select_columns": { "left": [], "right": [] },
+  "precheck": {
+    "check_missing_columns": true,
+    "flag_unmatched_left_keys": true,
+    "flag_duplicate_right_keys": true,
+    "sample_limit": 25
+  },
+  "save_as": null
+}"#;
+    fs::write(&single_rule_path, single_rule_json).unwrap();
+
+    let summary2 = tat_csv_analyser_lib::sql_converter::import_config_json_impl(
+        cfg_dir.to_str(),
+        single_rule_path.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary2.file_sets_imported, 0);
+    assert_eq!(summary2.rules_imported, 1);
+
+    let reloaded =
+        tat_csv_analyser_lib::config::load_workspace_config_from_dir(cfg_dir.to_str()).unwrap();
+    assert!(reloaded.file_sets.file_sets.contains_key("AlphaSet"));
+    assert_eq!(reloaded.join_rules.len(), 2);
+}
+
+
 
 
 

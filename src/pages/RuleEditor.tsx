@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowRight,
   Copy,
@@ -12,6 +12,7 @@ import {
   Save,
   Search,
   Trash2,
+  Upload,
 } from "lucide-react";
 import {
   FolderCsvEntry,
@@ -570,6 +571,38 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     }
   };
 
+  const handleImportConfig = async () => {
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const selected = await open({
+        title: "Import Rules or Config Bundle (.json)",
+        multiple: false,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      const summary = await invoke<{
+        file_sets_imported: number;
+        rules_imported: number;
+      }>("import_config_json", {
+        configDir: workspace?.config_dir ?? null,
+        sourcePath: selected,
+      });
+      await onConfigReload();
+      const parts: string[] = [];
+      if (summary.file_sets_imported > 0) {
+        parts.push(`${summary.file_sets_imported} file set(s)`);
+      }
+      if (summary.rules_imported > 0) {
+        parts.push(`${summary.rules_imported} rule(s)`);
+      }
+      setStatusMsg(`Imported ${parts.join(" and ")} from ${selected}`);
+    } catch (err) {
+      setError(`Import failed: ${String(err)}`);
+    }
+  };
+
   const renderEndpointEditor = (
     label: string,
     ep: EndpointDraft,
@@ -780,24 +813,32 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
           <button
             className="btn btn-sm"
             style={{ flex: 1, justifyContent: "center" }}
+            title="Import join_rules.json, file_sets.json, a single rule, or a config bundle"
+            onClick={handleImportConfig}
+          >
+            <Upload size={12} /> Import JSON
+          </button>
+          <button
+            className="btn btn-sm"
+            style={{ flex: 1, justifyContent: "center" }}
             disabled={rules.length === 0}
             title="Export all configured join rules as join_rules.json"
             onClick={() =>
               handleExportRules([], false, "join_rules_export.json")
             }
           >
-            <Download size={12} /> Export All Rules
+            <Download size={12} /> Export Rules
           </button>
           <button
             className="btn btn-sm"
             style={{ flex: 1, justifyContent: "center" }}
             disabled={rules.length === 0}
-            title="Export file_sets + join_rules as a portable local_overrides.json bundle"
+            title="Export file_sets + join_rules as a portable config bundle"
             onClick={() =>
               handleExportRules([], true, "tat_config_bundle.json")
             }
           >
-            <Download size={12} /> Export Bundle
+            <Download size={12} /> Bundle
           </button>
         </div>
 

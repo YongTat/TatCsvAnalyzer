@@ -31,6 +31,7 @@ interface FileSetPromptModalProps {
   onConfigReload: () => Promise<void>;
   onConfirm: (session: SessionContext) => void;
   onClose: () => void;
+  onSkipToExplorer?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -49,6 +50,7 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
   onConfigReload,
   onConfirm,
   onClose,
+  onSkipToExplorer,
 }) => {
   const fileSetNames = useMemo(
     () => (fileSetsConfig ? Object.keys(fileSetsConfig.file_sets) : []),
@@ -397,6 +399,30 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
         )}
         {error && <div className="alert alert-err">{error}</div>}
         {infoMsg && <div className="alert alert-ok">{infoMsg}</div>}
+
+        {fileSetNames.length === 0 && !creatingFileSet && !configError && (
+          <div
+            className="report-card"
+            style={{
+              marginBottom: 14,
+              borderColor: "rgba(56, 189, 248, 0.45)",
+              background: "rgba(56, 189, 248, 0.08)",
+            }}
+          >
+            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>
+              Welcome to TatCsvAnalyser!
+            </div>
+            <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+              No File Sets are configured yet (an empty <code>config/</code>{" "}
+              folder was automatically initialized for you). Select a{" "}
+              <strong>Working Folder</strong> below and click{" "}
+              <strong>+ New File Set</strong> to get started, or click{" "}
+              <strong>Skip to CSV Explorer</strong> to inspect and query CSV
+              files right away — you can also import a shared JSON bundle later
+              from the <strong>Rule Editor</strong>.
+            </div>
+          </div>
+        )}
 
         <div className="grid-2" style={{ marginBottom: 14 }}>
           <div>
@@ -840,19 +866,37 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
           </div>
         )}
 
-        <div className="row-flex" style={{ justifyContent: "flex-end" }}>
-          {canDismiss && (
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
+        <div
+          className="row-flex"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
+          <div>
+            {onSkipToExplorer && (
+              <button
+                type="button"
+                className="btn"
+                onClick={onSkipToExplorer}
+                title="Open CSV Explorer immediately without configuring a File Set"
+              >
+                Skip to CSV Explorer
+              </button>
+            )}
+          </div>
+          <div className="row-flex">
+            {canDismiss && (
+              <button type="button" className="btn" onClick={onClose}>
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleConfirm}
+              disabled={fileSetNames.length === 0}
+            >
+              Confirm File Set &amp; Unlock Workspace
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={handleConfirm}
-          >
-            Confirm File Set &amp; Unlock Workspace
-          </button>
+          </div>
         </div>
       </div>
     </div>

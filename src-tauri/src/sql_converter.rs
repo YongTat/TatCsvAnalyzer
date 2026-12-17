@@ -1047,3 +1047,126 @@ pub fn export_rules_impl(
 
     Ok(dest.to_string_lossy().to_string())
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportConfigSummary {
+    pub file_sets_imported: usize,
+    pub rules_imported: usize,
+}
+
+/// Imports File Sets and/or Join Rules from a user-selected JSON file and merges them
+/// into `config/file_sets.json` and `config/join_rules.json` (upserting by name).
+/// Supports:
+/// - Full bundle (`{ "file_sets": {...}, "join_rules": [...] }`)
+/// - Rules file (`{ "join_rules": [...] }`) or raw JSON array of rules
+/// - File Sets file (`{ "file_sets": {...} }`)
+/// - Single rule object (`{ "name": "...", "left": ..., "right": ... }`)
+pub fn import_config_json_impl(
+    config_dir: Option<&str>,
+    source_path: &str,
+) -> Result<ImportConfigSummary, String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("Import source path cannot be empty.".to_string());
+    }
+
+    let raw = fs::read_to_string(trimmed)
+        .map_err(|e| format!("Failed reading import file '{}': {}", trimmed, e))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in '{}': {}", trimmed, e))?;
+
+    let mut imported_file_sets: std::collections::BTreeMap<String, crate::config::FileSetSpec> =
+        std::collections::BTreeMap::new();
+    let mut imported_rules: Vec<JoinRule> = Vec::new();
+
+    if let Some(fs_val) = parsed.get("file_sets") {
+        if !fs_val.is_null() {
+            imported_file_sets = serde_json::from_value(fs_val.clone())
+                .map_err(|e| format!("Invalid 'file_sets' section in import file: {}", e))?;
+        }
+    }
+
+    if let Some(rules_val) = parsed.get("join_rules") {
+        if !rules_val.is_null() {
+            imported_rules = serde_json::from_value(rules_val.clone())
+                .map_err(|e| format!("Invalid 'join_rules' section in import file: {}", e))?;
+        }
+    } else if imported_file_sets.is_empty() {
+        if parsed.is_array() {
+            imported_rules = serde_json::from_value(parsed.clone())
+                .map_err(|e| format!("Invalid join rule array in import file: {}", e))?;
+        } else if parsed.get("name").is_some() {
+            let single: JoinRule = serde_json::from_value(parsed.clone())
+                .map_err(|e| format!("Invalid join rule object in import file: {}", e))?;
+            imported_rules.push(single);
+        }
+    }
+
+    if imported_file_sets.is_empty() && imported_rules.is_empty() {
+        return Err(
+            "No file_sets or join_rules found in the selected JSON file.".to_string(),
+        );
+    }
+
+    let dir = resolve_config_dir(config_dir)?;
+    let file_sets_imported = imported_file_sets.len();
+    let rules_imported = imported_rules.len();
+
+    if !imported_file_sets.is_empty() {
+        let fs_path = dir.join("file_sets.json");
+        let mut fs_config: crate::config::FileSetsConfig = if fs_path.exists() {
+            let existing = fs::read_to_string(&fs_path)
+                .map_err(|e| format!("Failed reading {}: {}", fs_path.display(), e))?;
+            serde_json::from_str(&existing)
+                .map_err(|e| format!("Invalid JSON in {}: {}", fs_path.display(), e))?
+        } else {
+            crate::config::FileSetsConfig {
+                version: 2,
+                file_sets: std::collections::BTreeMap::new(),
+            }
+        };
+
+        for (name, spec) in imported_file_sets {
+            fs_config.file_sets.insert(name, spec);
+        }
+
+        let serialized = serde_json::to_string_pretty(&fs_config)
+            .map_err(|e| format!("Failed serializing file_sets.json: {}", e))?;
+        fs::write(&fs_path, format!("{serialized}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", fs_path.display(), e))?;
+    }
+
+    if !imported_rules.is_empty() {
+        let rules_path = dir.join("join_rules.json");
+        let mut rules_file: JoinRulesFile = if rules_path.exists() {
+            let existing = fs::read_to_string(&rules_path)
+                .map_err(|e| format!("Failed reading {}: {}", rules_path.display(), e))?;
+            serde_json::from_str(&existing)
+                .map_err(|e| format!("Invalid JSON in {}: {}", rules_path.display(), e))?
+        } else {
+            JoinRulesFile {
+                version: 2,
+                join_rules: Vec::new(),
+            }
+        };
+
+        for rule in imported_rules {
+            if let Some(pos) = rules_file.join_rules.iter().position(|r| r.name == rule.name) {
+                rules_file.join_rules[pos] = rule;
+            } else {
+                rules_file.join_rules.push(rule);
+            }
+        }
+
+        let serialized = serde_json::to_string_pretty(&rules_file)
+            .map_err(|e| format!("Failed serializing join_rules.json: {}", e))?;
+        fs::write(&rules_path, format!("{serialized}\n"))
+            .map_err(|e| format!("Failed writing {}: {}", rules_path.display(), e))?;
+    }
+
+    Ok(ImportConfigSummary {
+        file_sets_imported,
+        rules_imported,
+    })
+}
+

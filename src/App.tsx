@@ -521,6 +521,10 @@ export const App: React.FC = () => {
           setPromptOpen(false);
         }}
         onClose={() => setPromptOpen(false)}
+        onSkipToExplorer={() => {
+          setPromptOpen(false);
+          setActiveTab("explorer");
+        }}
       />
 
       <FileSetEditorModal

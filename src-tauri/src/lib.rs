@@ -20,8 +20,9 @@ use engine::{
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
     delete_join_rule_impl, export_rules_impl, generate_rule_chain_from_sql_impl,
-    generate_rule_from_sql_impl, save_generated_rule_impl, save_rule_chain_impl,
-    upsert_join_rule_impl, DraftJoinChain, DraftJoinRule,
+    generate_rule_from_sql_impl, import_config_json_impl, save_generated_rule_impl,
+    save_rule_chain_impl, upsert_join_rule_impl, DraftJoinChain, DraftJoinRule,
+    ImportConfigSummary,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -381,6 +382,18 @@ async fn concat_matching_csvs(
     .map_err(|e| format!("Worker task failed: {}", e))?
 }
 
+#[tauri::command]
+async fn import_config_json(
+    config_dir: Option<String>,
+    source_path: String,
+) -> Result<ImportConfigSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        import_config_json_impl(config_dir.as_deref(), &source_path)
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -419,7 +432,8 @@ pub fn run() {
             upsert_join_rule,
             delete_join_rule,
             save_rule_chain,
-            export_rules
+            export_rules,
+            import_config_json
         ])
         .run(tauri::generate_context!())
         .expect("error while running TatCsvAnalyser");

@@ -166,19 +166,36 @@ fn default_sample_limit() -> usize {
     25
 }
 
+fn ensure_writable_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write_probe_{}", std::process::id()));
+    match fs::write(&probe, b"ok") {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Resolves the external `config/` directory:
-/// 1. Explicit `config_dir` argument if provided and non-empty.
-/// 2. `<exe_dir>/config` (production Windows/Linux bundle layout next to `TatCsvAnalyser.exe`).
-/// 3. Current working directory `config/` (or parent `../config` when running from `src-tauri`).
+/// 1. Explicit `config_dir` argument if provided and non-empty (auto-created if missing).
+/// 2. Existing `<exe_dir>/config`, `<cwd>/config`, or `<cwd>/../config`.
+/// 3. Auto-created `<exe_dir>/config` if writable (portable standalone `.exe` layout).
+/// 4. Fallback to `<LOCALAPPDATA>/TatCsvAnalyser/config` when the `.exe` lives in a read-only folder.
 pub fn resolve_config_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
     if let Some(dir) = config_dir {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
-            if path.is_dir() {
-                return Ok(path);
+            if !path.is_dir() {
+                fs::create_dir_all(&path).map_err(|e| {
+                    format!("Failed to create config directory '{}': {}", trimmed, e)
+                })?;
             }
-            return Err(format!("Specified config directory does not exist: {}", trimmed));
+            return Ok(path);
         }
     }
 
@@ -204,17 +221,51 @@ pub fn resolve_config_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
         }
     }
 
-    Err("Could not locate external config/ directory next to TatCsvAnalyser.exe or workspace root".to_string())
+    // Standalone zero-config bootstrap: prefer portable `<exe_dir>/config` when writable.
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let portable = exe_dir.join("config");
+            if ensure_writable_dir(&portable) {
+                return Ok(portable);
+            }
+        }
+    }
+
+    // Fallback for read-only install folders (e.g., Program Files or network shares).
+    let fallback = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("TatCsvAnalyser")
+        .join("config");
+    fs::create_dir_all(&fallback).map_err(|e| {
+        format!(
+            "Failed to create fallback config directory '{}': {}",
+            fallback.display(),
+            e
+        )
+    })?;
+    Ok(fallback)
 }
 
 /// Loads `file_sets.json`, `join_rules.json`, and optional `local_overrides.json`,
-/// merges overrides, and validates rule endpoints and `save_as` / `from_output` ordering.
-/// Never reads any user CSV files.
+/// auto-creating empty v2 starter files if missing, merges overrides, and validates rule
+/// endpoints and `save_as` / `from_output` ordering. Never reads any user CSV files.
 pub fn load_workspace_config_from_dir(config_dir: Option<&str>) -> Result<WorkspaceConfigPayload, String> {
     let dir = resolve_config_dir(config_dir)?;
     let file_sets_path = dir.join("file_sets.json");
     let join_rules_path = dir.join("join_rules.json");
     let overrides_path = dir.join("local_overrides.json");
+
+    if !file_sets_path.exists() {
+        let starter = "{\n  \"version\": 2,\n  \"file_sets\": {}\n}\n";
+        fs::write(&file_sets_path, starter)
+            .map_err(|e| format!("Failed to initialize {}: {}", file_sets_path.display(), e))?;
+    }
+
+    if !join_rules_path.exists() {
+        let starter = "{\n  \"version\": 2,\n  \"join_rules\": []\n}\n";
+        fs::write(&join_rules_path, starter)
+            .map_err(|e| format!("Failed to initialize {}: {}", join_rules_path.display(), e))?;
+    }
 
     let file_sets_raw = fs::read_to_string(&file_sets_path)
         .map_err(|e| format!("Failed to read {}: {}", file_sets_path.display(), e))?;
