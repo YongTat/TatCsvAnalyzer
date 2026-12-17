@@ -3,7 +3,12 @@ name: Build Windows Executable
 on:
   push:
     branches: [main]
+    tags:
+      - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -55,3 +60,39 @@ jobs:
           name: TatCsvAnalyser-Windows-Demo
           path: dist-portable/
           retention-days: 30
+
+      - name: Publish GitHub Release (on v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          Compress-Archive -Path "dist-portable\*" -DestinationPath "TatCsvAnalyser-Windows-Demo.zip" -Force
+
+          $isPre = $tag -match "(?i)-(alpha|beta|rc)"
+          $notesTemplate = @'
+          ## TatCsvAnalyser __TAG__
+
+          ### Quick Start (Standalone Alpha)
+          1. Download **`TatCsvAnalyser.exe`** below and place it in any folder.
+          2. Double-click to launch — an empty `config/` folder is automatically created on first run (falls back to `%LOCALAPPDATA%\TatCsvAnalyser\config\` if the folder is read-only).
+          3. Create File Sets & Rules directly from the UI, click **Skip to CSV Explorer** to inspect/query CSVs immediately, or import a shared JSON bundle from the **Rule Editor**.
+
+          > **Note:** `TatCsvAnalyser-Windows-Demo.zip` is also attached if you want the sample CSV test cases.
+          '@
+          $notes = $notesTemplate.Replace("__TAG__", $tag)
+
+          $argsList = @(
+            "release", "create", $tag,
+            "src-tauri/target/release/TatCsvAnalyser.exe",
+            "TatCsvAnalyser-Windows-Demo.zip",
+            "--title", "TatCsvAnalyser $tag",
+            "--notes", $notes
+          )
+          if ($isPre) {
+            $argsList += "--prerelease"
+          }
+
+          gh @argsList
+
