@@ -6,6 +6,8 @@ import {
   BarChart3,
   BookmarkPlus,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Download,
   FileSearch,
@@ -19,6 +21,7 @@ import {
 } from "lucide-react";
 import { ResultPivotView } from "../components/ResultPivotView";
 import { SearchableSelect } from "../components/SearchableSelect";
+import { SqlAutocompleteTextarea } from "../components/SqlAutocompleteTextarea";
 import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
 import {
   DuplicateCheckPayload,
@@ -34,6 +37,7 @@ interface CsvExplorerProps {
   folderCsvs: FolderCsvEntry[];
   launchRequest?: ExplorerSqlLaunchRequest | null;
   onSaveAsRule?: (sql: string) => void;
+  onTitleChange?: (title: string) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -47,9 +51,11 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   folderCsvs,
   launchRequest = null,
   onSaveAsRule,
+  onTitleChange,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [profile, setProfile] = useState<SingleCsvProfilePayload | null>(null);
+  const [pickerExpanded, setPickerExpanded] = useState<boolean>(true);
   const [inspecting, setInspecting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -148,6 +154,8 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         );
         setProfile(res);
         setSelectedPath(trimmed);
+        setPickerExpanded(false);
+        onTitleChange?.(res.file_name);
         await loadPage(res.result_id, 0, pageLimit, emptyFilter);
         return res;
       } catch (err) {
@@ -157,7 +165,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setInspecting(false);
       }
     },
-    [loadPage, pageLimit]
+    [loadPage, pageLimit, onTitleChange]
   );
 
   // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
@@ -408,23 +416,71 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
 
   return (
     <div className="stack">
-      {/* Top File Picker Card */}
-      <div className="card">
-        <div className="card-header">
-          <div>
+      {/* Top File Picker Card (auto-collapses once a CSV is loaded) */}
+      <div
+        className="card"
+        style={
+          !pickerExpanded && profile
+            ? { padding: "10px 16px", marginBottom: 0 }
+            : { marginBottom: 0 }
+        }
+      >
+        <div
+          className="card-header"
+          style={
+            !pickerExpanded && profile
+              ? { marginBottom: 0, flexWrap: "wrap", gap: 8 }
+              : { flexWrap: "wrap", gap: 8 }
+          }
+        >
+          <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
             <h3 className="card-title row-flex">
               <FileSearch size={17} color="#38bdf8" />
-              Single-CSV Explorer &amp; Pivot Chart
+              {!pickerExpanded && profile
+                ? profile.file_name
+                : "Single-CSV Explorer & Pivot Chart"}
             </h3>
-            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-              Inspect, filter, check nulls/duplicates, and build Pivot Charts on
-              any single CSV — no join rule required.
-            </div>
+            {!pickerExpanded && profile ? (
+              <span
+                className="muted mono"
+                style={{ fontSize: 11 }}
+                title={profile.file_path}
+              >
+                {profile.file_path}
+              </span>
+            ) : (
+              <div className="muted" style={{ fontSize: 12, width: "100%" }}>
+                Inspect, filter, check nulls/duplicates, run SQL, and build
+                Pivot Charts on any single CSV — no join rule required.
+              </div>
+            )}
           </div>
 
-          <div className="row-flex">
+          <div className="row-flex" style={{ gap: 6 }}>
             {profile && (
               <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setPickerExpanded((prev) => !prev)}
+                  title={
+                    pickerExpanded
+                      ? "Collapse file picker"
+                      : "Expand to select a different CSV"
+                  }
+                >
+                  {pickerExpanded ? (
+                    <>
+                      <ChevronUp size={14} />
+                      Hide Picker
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown size={14} />
+                      Change CSV
+                    </>
+                  )}
+                </button>
                 <button
                   className="btn btn-sm"
                   onClick={() => runInspect(profile.file_path)}
@@ -445,65 +501,72 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
           </div>
         </div>
 
-        <div className="row-flex" style={{ gap: 10, alignItems: "flex-end" }}>
-          <div style={{ flex: 1, minWidth: 260 }}>
-            <label className="field-label">
-              Select CSV from Working Folder ({folderCsvs.length})
-            </label>
-            <SearchableSelect
-              options={folderCsvs.map((f) => ({
-                value: f.path,
-                label: f.name,
-                meta: formatBytes(f.size_bytes),
-              }))}
-              value={
-                folderCsvs.some((f) => f.path === selectedPath)
-                  ? selectedPath
-                  : ""
-              }
-              onChange={(val) => {
-                if (val) {
-                  setSelectedPath(val);
-                  runInspect(val);
-                }
-              }}
-              disabled={inspecting || folderCsvs.length === 0}
-              placeholder={
-                folderCsvs.length > 0
-                  ? "-- Pick or search a CSV to inspect --"
-                  : folderPath
-                    ? "No CSV files found in working folder"
-                    : "Select a working folder or click Browse Any CSV"
-              }
-              searchPlaceholder="Type to search CSV file name..."
-            />
-          </div>
-
-          <button
-            className="btn"
-            onClick={handleBrowseAnyCsv}
-            disabled={inspecting}
-          >
-            <FolderOpen size={15} />
-            Browse Any CSV…
-          </button>
-
-          {selectedPath && (
-            <button
-              className="btn btn-primary"
-              onClick={() => runInspect(selectedPath)}
-              disabled={inspecting}
+        {(pickerExpanded || !profile) && (
+          <>
+            <div
+              className="row-flex"
+              style={{ gap: 10, alignItems: "flex-end" }}
             >
-              <FileSearch size={15} />
-              {inspecting ? "Inspecting…" : "Inspect CSV"}
-            </button>
-          )}
-        </div>
+              <div style={{ flex: 1, minWidth: 260 }}>
+                <label className="field-label">
+                  Select CSV from Working Folder ({folderCsvs.length})
+                </label>
+                <SearchableSelect
+                  options={folderCsvs.map((f) => ({
+                    value: f.path,
+                    label: f.name,
+                    meta: formatBytes(f.size_bytes),
+                  }))}
+                  value={
+                    folderCsvs.some((f) => f.path === selectedPath)
+                      ? selectedPath
+                      : ""
+                  }
+                  onChange={(val) => {
+                    if (val) {
+                      setSelectedPath(val);
+                      runInspect(val);
+                    }
+                  }}
+                  disabled={inspecting || folderCsvs.length === 0}
+                  placeholder={
+                    folderCsvs.length > 0
+                      ? "-- Pick or search a CSV to inspect --"
+                      : folderPath
+                        ? "No CSV files found in working folder"
+                        : "Select a working folder or click Browse Any CSV"
+                  }
+                  searchPlaceholder="Type to search CSV file name..."
+                />
+              </div>
 
-        {profile && (
-          <div className="muted mono" style={{ fontSize: 11, marginTop: 8 }}>
-            Loaded: {profile.file_path}
-          </div>
+              <button
+                className="btn"
+                onClick={handleBrowseAnyCsv}
+                disabled={inspecting}
+              >
+                <FolderOpen size={15} />
+                Browse Any CSV…
+              </button>
+
+              {selectedPath && (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => runInspect(selectedPath)}
+                  disabled={inspecting}
+                >
+                  <FileSearch size={15} />
+                  {inspecting ? "Inspecting…" : "Inspect CSV"}
+                </button>
+              )}
+            </div>
+
+            {profile && (
+              <div className="muted mono" style={{ fontSize: 11, marginTop: 8 }}>
+                Loaded: {profile.file_path}
+              </div>
+            )}
+          </>
         )}
       </div>
 
@@ -845,19 +908,16 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                     ))}
                   </div>
 
-                  <textarea
-                    ref={sqlTextareaRef}
-                    className="textarea mono"
+                  <SqlAutocompleteTextarea
+                    textareaRef={sqlTextareaRef}
                     rows={5}
                     value={sqlText}
-                    onChange={(e) => setSqlText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                        e.preventDefault();
-                        handleRunSql();
-                      }
-                    }}
-                    placeholder="SELECT * FROM data WHERE ... LIMIT 100"
+                    onChange={setSqlText}
+                    onRunShortcut={() => handleRunSql()}
+                    primaryTableName={profile.file_name.replace(/\.csv$/i, "")}
+                    primaryColumns={profile.columns}
+                    folderCsvs={folderCsvs}
+                    placeholder="SELECT * FROM data WHERE ... LIMIT 100  (Ctrl+Space for suggestions, Ctrl+Enter to run)"
                   />
                 </div>
 

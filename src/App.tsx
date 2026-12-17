@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Code2,
+  Copy,
   Database,
   FilePenLine,
   FileSearch,
   Layers,
+  Minus,
   RefreshCw,
   ShieldCheck,
+  Square,
+  X,
 } from "lucide-react";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
-import { CsvExplorer } from "./pages/CsvExplorer";
+import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
 import { JoinRunner } from "./pages/JoinRunner";
 import { RuleEditor } from "./pages/RuleEditor";
@@ -255,19 +260,76 @@ export const App: React.FC = () => {
     }
   }, [session.active_file_set, session.slot_files, workspace]);
 
+  const [isMaximized, setIsMaximized] = useState<boolean>(false);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    try {
+      const appWindow = getCurrentWindow();
+      appWindow.isMaximized().then(setIsMaximized).catch(() => {});
+      appWindow
+        .onResized(() => {
+          appWindow.isMaximized().then(setIsMaximized).catch(() => {});
+        })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Running in non-Tauri browser preview
+    }
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handleMinimize = () => {
+    try {
+      getCurrentWindow().minimize().catch(() => {});
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  const handleToggleMaximize = () => {
+    try {
+      const appWindow = getCurrentWindow();
+      appWindow
+        .toggleMaximize()
+        .then(() => appWindow.isMaximized().then(setIsMaximized))
+        .catch(() => {});
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  const handleCloseWindow = () => {
+    try {
+      getCurrentWindow().close().catch(() => {});
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
   const isSessionConfigured = Boolean(
     session.active_file_set && session.folder_path
   );
 
   return (
     <div className="app-shell">
-      <header className="top-nav">
-        <div className="brand">
-          <div className="brand-badge">TAT</div>
-          <div>
-            <h1>TatCsvAnalyser</h1>
-            <div className="brand-sub">
-              Local-First CSV Pre-Analysis &amp; Polars Join Workbench
+      <header className="top-nav" data-tauri-drag-region>
+        <div
+          className="brand"
+          data-tauri-drag-region
+          onDoubleClick={handleToggleMaximize}
+        >
+          <div className="brand-badge" data-tauri-drag-region>
+            TAT
+          </div>
+          <div data-tauri-drag-region>
+            <h1 data-tauri-drag-region>TatCsvAnalyser</h1>
+            <div className="brand-sub" data-tauri-drag-region>
+              CSV Pre-Analysis &amp; Polars Workbench
             </div>
           </div>
         </div>
@@ -310,24 +372,56 @@ export const App: React.FC = () => {
           </button>
         </nav>
 
-        <div className="session-pill">
-          <button
-            className="btn btn-sm"
-            onClick={() => setPromptOpen(true)}
-            title="Change active file set and working folder"
-          >
-            <Database size={13} />
-            {session.active_file_set
-              ? `Set: ${session.active_file_set}`
-              : "Select File Set"}
-          </button>
-          <button
-            className="btn btn-sm"
-            onClick={loadConfig}
-            title="Reload external config/*.json"
-          >
-            <RefreshCw size={13} />
-          </button>
+        <div className="top-nav-right" data-tauri-drag-region>
+          <div className="session-pill">
+            <button
+              className="btn btn-sm"
+              onClick={() => setPromptOpen(true)}
+              title="Change active file set and working folder"
+            >
+              <Database size={13} />
+              {session.active_file_set
+                ? `Set: ${session.active_file_set}`
+                : "Select File Set"}
+            </button>
+            <button
+              className="btn btn-sm"
+              onClick={loadConfig}
+              title="Reload external config/*.json"
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+
+          <div className="window-controls" aria-label="Window controls">
+            <button
+              type="button"
+              className="win-btn"
+              onClick={handleMinimize}
+              title="Minimize"
+              aria-label="Minimize"
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              onClick={handleToggleMaximize}
+              title={isMaximized ? "Restore" : "Maximize"}
+              aria-label={isMaximized ? "Restore" : "Maximize"}
+            >
+              {isMaximized ? <Copy size={12} /> : <Square size={12} />}
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-close"
+              onClick={handleCloseWindow}
+              title="Close"
+              aria-label="Close"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -366,7 +460,7 @@ export const App: React.FC = () => {
         )}
 
         <div style={{ display: activeTab === "explorer" ? "block" : "none" }}>
-          <CsvExplorer
+          <CsvExplorerTabs
             folderPath={session.folder_path}
             folderCsvs={folderCsvs}
             launchRequest={explorerLaunch}

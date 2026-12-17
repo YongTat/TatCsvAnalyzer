@@ -19,6 +19,7 @@ import {
   JoinRule,
   WorkspaceConfigPayload,
 } from "../types";
+import { SqlAutocompleteTextarea } from "../components/SqlAutocompleteTextarea";
 
 interface RuleGeneratorProps {
   workspace: WorkspaceConfigPayload | null;
@@ -538,13 +539,14 @@ export const RuleGenerator: React.FC<RuleGeneratorProps> = ({
           </div>
         )}
 
-        <textarea
-          ref={sqlTextareaRef}
-          className="textarea"
+        <SqlAutocompleteTextarea
+          textareaRef={sqlTextareaRef}
           rows={7}
           value={sql}
-          onChange={(e) => setSql(e.target.value)}
-          placeholder="Paste a SELECT ... FROM t1 JOIN t2 ON ... JOIN t3 ON ... query here"
+          onChange={setSql}
+          onRunShortcut={() => handleParseSql()}
+          folderCsvs={folderCsvs}
+          placeholder="Paste or type a SELECT ... FROM t1 JOIN t2 ON ... JOIN t3 ON ... query (Ctrl+Space for suggestions, Ctrl+Enter to parse)"
         />
       </div>
 
