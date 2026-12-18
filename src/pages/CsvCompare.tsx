@@ -1107,9 +1107,10 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
 
               {diff.truncated && (
                 <div className="muted" style={{ fontSize: 11, marginBottom: 6 }}>
-                  Showing first {diff.rows.length.toLocaleString()} of{" "}
-                  {diff.total_diff_rows.toLocaleString()} diff rows in preview
-                  (Export CSV / Excel contains all{" "}
+                  Showing up to {maxDiffRows.toLocaleString()} preview rows per
+                  status ({diff.rows.length.toLocaleString()} of{" "}
+                  {diff.total_diff_rows.toLocaleString()} total diff rows;
+                  Export CSV / Excel contains all{" "}
                   {diff.total_diff_rows.toLocaleString()} diff rows).
                 </div>
               )}

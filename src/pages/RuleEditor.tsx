@@ -1,12 +1,12 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowRight,
+  Code2,
   Copy,
   Download,
   FilePenLine,
-  GitBranch,
   Link2,
   Plus,
   Save,
@@ -21,12 +21,14 @@ import {
   JoinRule,
   WorkspaceConfigPayload,
 } from "../types";
+import { RuleGenerator } from "./RuleGenerator";
 
 interface RuleEditorProps {
   workspace: WorkspaceConfigPayload | null;
   activeFileSet: string | null;
   folderCsvs: FolderCsvEntry[];
   onConfigReload: () => Promise<void>;
+  incomingSql?: { id: number; sql: string } | null;
 }
 
 interface EndpointDraft {
@@ -82,6 +84,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   activeFileSet,
   folderCsvs,
   onConfigReload,
+  incomingSql = null,
 }) => {
   const rules = workspace?.join_rules ?? [];
   const fileSetNames = useMemo(
@@ -90,10 +93,11 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   );
   const defaultFs = activeFileSet || fileSetNames[0] || "Primary";
 
-  const [editorMode, setEditorMode] = useState<"single" | "chain">("single");
+  const [editorMode, setEditorMode] = useState<"visual" | "sql">("visual");
+  const lastIncomingSqlIdRef = useRef<number | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
 
-  // Single-rule editor state
+  // Unified Visual Rule Editor state (starts as 2-table join; optional extraChainSteps adds Table 3+)
   const [originalName, setOriginalName] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [group, setGroup] = useState("");
@@ -119,6 +123,9 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   ]);
   const [leftCols, setLeftCols] = useState("");
   const [rightCols, setRightCols] = useState("");
+  const [extraChainSteps, setExtraChainSteps] = useState<ChainJoinStepDraft[]>(
+    []
+  );
   const [checkMissing, setCheckMissing] = useState(true);
   const [flagUnmatched, setFlagUnmatched] = useState(true);
   const [flagDuplicates, setFlagDuplicates] = useState(true);
@@ -127,33 +134,19 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   const [passMode, setPassMode] = useState("");
   const [passThreshold, setPassThreshold] = useState(0);
 
-  // Multi-table chain builder state (3+ tables)
-  const [chainName, setChainName] = useState("multi_table_join");
-  const [chainGroup, setChainGroup] = useState("");
-  const [chainDesc, setChainDesc] = useState("");
-  const [chainBaseFs, setChainBaseFs] = useState(defaultFs);
-  const [chainBaseSlot, setChainBaseSlot] = useState("");
-  const [chainBaseCols, setChainBaseCols] = useState("");
-  const [chainSteps, setChainSteps] = useState<ChainJoinStepDraft[]>([
-    {
-      join_type: "left",
-      file_set: defaultFs,
-      slot: "",
-      keys: [{ left: "", right: "", trim: true, case_insensitive: false }],
-      right_select_cols: "",
-    },
-    {
-      join_type: "left",
-      file_set: defaultFs,
-      slot: "",
-      keys: [{ left: "", right: "", trim: true, case_insensitive: false }],
-      right_select_cols: "",
-    },
-  ]);
-
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  // Switch automatically to SQL Generator when arriving via "Save as Rule" from CSV Explorer
+  useEffect(() => {
+    if (incomingSql && incomingSql.id !== lastIncomingSqlIdRef.current) {
+      lastIncomingSqlIdRef.current = incomingSql.id;
+      setEditorMode("sql");
+      setError(null);
+      setStatusMsg(null);
+    }
+  }, [incomingSql]);
 
   const existingGroups = useMemo(
     () =>
@@ -168,7 +161,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   );
 
   const loadRuleIntoForm = (rule: JoinRule, asCopy = false) => {
-    setEditorMode("single");
+    setEditorMode("visual");
     setOriginalName(asCopy ? null : rule.name);
     setName(asCopy ? `${rule.name}_copy` : rule.name);
     setGroup(rule.group ?? "");
@@ -184,6 +177,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     );
     setLeftCols((rule.select_columns?.left ?? []).join(", "));
     setRightCols((rule.select_columns?.right ?? []).join(", "));
+    setExtraChainSteps([]);
     setCheckMissing(rule.precheck?.check_missing_columns ?? true);
     setFlagUnmatched(rule.precheck?.flag_unmatched_left_keys ?? true);
     setFlagDuplicates(rule.precheck?.flag_duplicate_right_keys ?? true);
@@ -196,7 +190,7 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
   };
 
   const startNewRule = () => {
-    setEditorMode("single");
+    setEditorMode("visual");
     setOriginalName(null);
     setName("");
     setGroup("");
@@ -223,17 +217,18 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setKeys([{ left: "", right: "", trim: true, case_insensitive: false }]);
     setLeftCols("");
     setRightCols("");
+    setExtraChainSteps([]);
     setCheckMissing(true);
     setFlagUnmatched(true);
     setFlagDuplicates(true);
     setSampleLimit(25);
     setError(null);
-    setStatusMsg("Creating a new 2-table join rule.");
+    setStatusMsg("Creating a new rule. Add more tables below if you need a 3+ table chain.");
   };
 
   const startChainFromRule = (parentRule: JoinRule) => {
     const outName = parentRule.save_as?.trim() || `${parentRule.name}_out`;
-    setEditorMode("single");
+    setEditorMode("visual");
     setOriginalName(null);
     setName(`${parentRule.name}_next`);
     setGroup(parentRule.group ?? "");
@@ -257,6 +252,10 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     setKeys([{ left: "", right: "", trim: true, case_insensitive: false }]);
     setLeftCols("");
     setRightCols("");
+    setExtraChainSteps([]);
+    setSqlQuery("");
+    setPassMode("");
+    setPassThreshold(0);
     setError(null);
     setStatusMsg(
       parentRule.save_as
@@ -265,15 +264,20 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     );
   };
 
-  const openChainBuilder = () => {
-    setEditorMode("chain");
-    setChainBaseFs(defaultFs);
+  const openSqlGenerator = () => {
+    setEditorMode("sql");
     setError(null);
     setStatusMsg(null);
   };
 
   useEffect(() => {
-    if (rules.length > 0 && !originalName && !name && editorMode === "single") {
+    if (
+      rules.length > 0 &&
+      !originalName &&
+      !name &&
+      editorMode === "visual" &&
+      !incomingSql
+    ) {
       loadRuleIntoForm(rules[0]);
     }
   }, [rules]);
@@ -403,19 +407,37 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
     passThreshold,
   ]);
 
-  // Build ordered JoinRule[] from the Multi-Table Chain Builder
-  const generatedChainRules: JoinRule[] = useMemo(() => {
-    const prefix = chainName.trim() || "chain";
-    const grp = chainGroup.trim() ? chainGroup.trim() : undefined;
-    const baseLeftCols = parseCsvList(chainBaseCols);
-    let accumulatedCols = [...baseLeftCols];
+  const isMultiTableChain =
+    extraChainSteps.length > 0 && sqlQuery.trim().length === 0;
 
-    return chainSteps.map((step, idx) => {
-      const stepNum = idx + 1;
-      const isFirst = idx === 0;
-      const isLast = idx === chainSteps.length - 1;
+  // Build ordered JoinRule[] when 1+ extra chained tables are added to the Visual Builder
+  const generatedChainRules: JoinRule[] = useMemo(() => {
+    if (!isMultiTableChain) return [draftRule];
+    const prefix = name.trim() || "chain";
+    const grp = group.trim() ? group.trim() : undefined;
+    const step1Out = saveAs.trim() || `${prefix}_step1_out`;
+    const baseLeftCols = parseCsvList(leftCols);
+    const step1RightCols = parseCsvList(rightCols);
+    let accumulatedCols =
+      baseLeftCols.length > 0 && step1RightCols.length > 0
+        ? [...baseLeftCols, ...step1RightCols]
+        : [];
+
+    const firstRule: JoinRule = {
+      ...draftRule,
+      name: `${prefix}_step1`,
+      group: grp,
+      description:
+        description.trim() ||
+        `Step 1: ${left.from_output || left.slot || "table1"} ${joinType.toUpperCase()} JOIN ${right.from_output || right.slot || "table2"}`,
+      save_as: step1Out,
+    };
+
+    const restRules: JoinRule[] = extraChainSteps.map((step, idx) => {
+      const stepNum = idx + 2;
+      const isLast = idx === extraChainSteps.length - 1;
+      const prevOut = idx === 0 ? step1Out : `${prefix}_step${idx + 1}_out`;
       const stepOut = isLast ? `${prefix}_final` : `${prefix}_step${stepNum}_out`;
-      const prevOut = `${prefix}_step${idx}_out`;
       const rightSel = parseCsvList(step.right_select_cols);
 
       const leftSel =
@@ -432,20 +454,12 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
         name: `${prefix}_step${stepNum}`,
         group: grp,
         description:
-          chainDesc.trim() ||
-          (isFirst
-            ? `Step ${stepNum}: ${chainBaseSlot || "table1"} ${step.join_type.toUpperCase()} JOIN ${step.slot || `table${stepNum + 1}`}`
-            : `Step ${stepNum}: ${prevOut} ${step.join_type.toUpperCase()} JOIN ${step.slot || `table${stepNum + 1}`}`),
-        left: isFirst
-          ? {
-              file_set: chainBaseFs.trim(),
-              slot: chainBaseSlot.trim(),
-              alias: "t1",
-            }
-          : {
-              from_output: prevOut,
-              alias: `s${idx}`,
-            },
+          description.trim() ||
+          `Step ${stepNum}: ${prevOut} ${step.join_type.toUpperCase()} JOIN ${step.slot || `table${stepNum + 1}`}`,
+        left: {
+          from_output: prevOut,
+          alias: `s${idx + 1}`,
+        },
         right: {
           file_set: step.file_set.trim(),
           slot: step.slot.trim(),
@@ -458,23 +472,78 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
           right: leftSel.length > 0 ? rightSel : [],
         },
         precheck: {
-          check_missing_columns: true,
-          flag_unmatched_left_keys: true,
-          flag_duplicate_right_keys: true,
-          sample_limit: 25,
+          check_missing_columns: checkMissing,
+          flag_unmatched_left_keys: flagUnmatched,
+          flag_duplicate_right_keys: flagDuplicates,
+          sample_limit: sampleLimit,
         },
         save_as: stepOut,
       };
     });
-  }, [chainName, chainDesc, chainBaseFs, chainBaseSlot, chainBaseCols, chainSteps]);
 
-  const handleSaveSingle = async (
+    return [firstRule, ...restRules];
+  }, [
+    isMultiTableChain,
+    draftRule,
+    name,
+    group,
+    description,
+    saveAs,
+    left,
+    right,
+    joinType,
+    leftCols,
+    rightCols,
+    extraChainSteps,
+    checkMissing,
+    flagUnmatched,
+    flagDuplicates,
+    sampleLimit,
+  ]);
+
+  const handleSaveVisual = async (
     targetFile: "join_rules.json" | "local_overrides.json"
   ) => {
     if (!name.trim()) {
       setError("Rule Name is required.");
       return;
     }
+
+    if (isMultiTableChain) {
+      for (let i = 0; i < extraChainSteps.length; i++) {
+        const s = extraChainSteps[i];
+        if (!s.slot.trim()) {
+          setError(`Table ${i + 3} slot is required.`);
+          return;
+        }
+        if (s.keys.some((k) => !k.left.trim() || !k.right.trim())) {
+          setError(
+            `Fill in both left and right join key columns for Table ${i + 3}.`
+          );
+          return;
+        }
+      }
+      setSaving(true);
+      setError(null);
+      setStatusMsg(null);
+      try {
+        const count = await invoke<number>("save_rule_chain", {
+          configDir: workspace?.config_dir ?? null,
+          rulesJson: generatedChainRules,
+          targetFile,
+        });
+        await onConfigReload();
+        setStatusMsg(
+          `Saved ${count}-step chain (${extraChainSteps.length + 2} tables) to ${targetFile}.`
+        );
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     setSaving(true);
     setError(null);
     setStatusMsg(null);
@@ -489,49 +558,6 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
       setOriginalName(draftRule.name);
       setStatusMsg(
         `${originalName ? "Updated" : "Saved"} rule '${draftRule.name}' in ${targetFile}.`
-      );
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveChain = async (
-    targetFile: "join_rules.json" | "local_overrides.json"
-  ) => {
-    if (!chainName.trim()) {
-      setError("Chain Name is required.");
-      return;
-    }
-    if (!chainBaseSlot.trim()) {
-      setError("Base Table (Table 1) slot is required.");
-      return;
-    }
-    for (let i = 0; i < chainSteps.length; i++) {
-      const s = chainSteps[i];
-      if (!s.slot.trim()) {
-        setError(`Table ${i + 2} slot is required.`);
-        return;
-      }
-      if (s.keys.some((k) => !k.left.trim() || !k.right.trim())) {
-        setError(`Fill in both left and right join key columns for Table ${i + 2}.`);
-        return;
-      }
-    }
-
-    setSaving(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const count = await invoke<number>("save_rule_chain", {
-        configDir: workspace?.config_dir ?? null,
-        rulesJson: generatedChainRules,
-        targetFile,
-      });
-      await onConfigReload();
-      setStatusMsg(
-        `Saved ${count}-step chain (${chainSteps.length + 1} tables) to ${targetFile}.`
       );
     } catch (err) {
       setError(String(err));
@@ -739,17 +765,22 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
         <div className="card-header" style={{ flexWrap: "wrap" }}>
           <h2 className="card-title">
             <FilePenLine size={16} color="#38bdf8" />
-            Existing Rules ({rules.length})
+            Rules ({rules.length})
           </h2>
           <div className="row-flex" style={{ gap: 6 }}>
-            <button className="btn btn-sm" onClick={startNewRule}>
-              <Plus size={12} /> 2-Table
+            <button
+              className={`btn btn-sm ${editorMode === "visual" && !originalName ? "btn-primary" : ""}`}
+              onClick={startNewRule}
+              title="Create a new rule visually (2 tables, or chain 3+ tables inline)"
+            >
+              <Plus size={12} /> New Rule
             </button>
             <button
-              className="btn btn-sm btn-primary"
-              onClick={openChainBuilder}
+              className={`btn btn-sm ${editorMode === "sql" ? "btn-primary" : ""}`}
+              onClick={openSqlGenerator}
+              title="Generate a join rule or SQL check from a SQL query"
             >
-              <GitBranch size={12} /> 3+ Table Chain
+              <Code2 size={12} /> From SQL
             </button>
           </div>
         </div>
@@ -863,12 +894,13 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
 
         {filteredRules.length === 0 ? (
           <div className="muted" style={{ fontSize: 13, padding: "12px 0" }}>
-            No matching rules found. Create a 2-table rule or a 3+ table chain.
+            No matching rules found. Click <strong>New Rule</strong> or{" "}
+            <strong>From SQL</strong> to create one.
           </div>
         ) : (
           filteredRules.map((rule, idx) => {
             const isSelected =
-              editorMode === "single" && originalName === rule.name;
+              editorMode === "visual" && originalName === rule.name;
             const isCheckedForGroup = selectedForGroup.includes(rule.name);
             const isChained = Boolean(
               rule.left.from_output || rule.right.from_output
@@ -988,10 +1020,14 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
         )}
       </div>
 
-      {/* Right Pane: Single Rule Editor OR Multi-Table Chain Builder */}
+      {/* Right Pane: Visual Rule Builder OR SQL Rule Generator */}
       <div>
-        {error && <div className="alert alert-err">{error}</div>}
-        {statusMsg && <div className="alert alert-ok">{statusMsg}</div>}
+        {editorMode === "visual" && error && (
+          <div className="alert alert-err">{error}</div>
+        )}
+        {editorMode === "visual" && statusMsg && (
+          <div className="alert alert-ok">{statusMsg}</div>
+        )}
 
         <datalist id="editor-file-sets">
           {fileSetNames.map((n) => (
@@ -1004,496 +1040,33 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
           ))}
         </datalist>
 
-        {editorMode === "chain" ? (
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">
-                  <GitBranch size={16} color="#38bdf8" />
-                  Multi-Table Chain Builder ({chainSteps.length + 1} Tables)
-                </h2>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Build a 3+ table join in one place. Saves ordered{" "}
-                  <code>save_as</code> → <code>from_output</code> steps
-                  automatically.
-                </div>
-              </div>
-              <div className="row-flex">
-                <button
-                  className="btn btn-sm"
-                  disabled={saving}
-                  onClick={() => handleSaveChain("local_overrides.json")}
-                >
-                  <Save size={14} /> Save Chain to local_overrides.json
-                </button>
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={saving}
-                  onClick={() => handleSaveChain("join_rules.json")}
-                >
-                  <Save size={14} /> Save Chain ({chainSteps.length} Steps)
-                </button>
-              </div>
-            </div>
-
-            {/* Visual Pipeline Strip */}
-            <div
-              className="report-card"
-              style={{
-                marginBottom: 14,
-                display: "flex",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
-              <span
-                className="chip"
-                style={{
-                  border: "1px solid var(--accent)",
-                  fontWeight: 700,
-                }}
-              >
-                1. {chainBaseSlot || "Base Table"}
-              </span>
-              {chainSteps.map((st, idx) => (
-                <React.Fragment key={idx}>
-                  <span
-                    className="row-flex muted"
-                    style={{ gap: 4, fontSize: 11 }}
-                  >
-                    <ArrowRight size={13} />
-                    {st.join_type.toUpperCase()}
-                  </span>
-                  <span className="chip" style={{ fontWeight: 700 }}>
-                    {idx + 2}. {st.slot || `Table ${idx + 2}`}
-                  </span>
-                </React.Fragment>
-              ))}
-            </div>
-
-            <div className="grid-3" style={{ marginBottom: 12 }}>
-              <div>
-                <label className="field-label">Chain Prefix Name</label>
-                <input
-                  className="input mono"
-                  value={chainName}
-                  onChange={(e) => setChainName(e.target.value)}
-                  placeholder="e.g. eqpt_full_check"
-                />
-              </div>
-              <div>
-                <label className="field-label">Check Group (optional)</label>
-                <input
-                  className="input"
-                  list="editor-rule-groups"
-                  value={chainGroup}
-                  onChange={(e) => setChainGroup(e.target.value)}
-                  placeholder="e.g. Equipment Checks"
-                />
-              </div>
-              <div>
-                <label className="field-label">Description (optional)</label>
-                <input
-                  className="input"
-                  value={chainDesc}
-                  onChange={(e) => setChainDesc(e.target.value)}
-                  placeholder="Describe this multi-table pipeline"
-                />
-              </div>
-            </div>
-
-            {/* Base Table (Table 1) */}
-            <div className="report-card" style={{ marginBottom: 12 }}>
-              <div className="field-label" style={{ color: "var(--accent)" }}>
-                Table 1 — Base Table
-              </div>
-              <div className="grid-3">
-                <div>
-                  <label className="field-label">File Set</label>
-                  <input
-                    className="input"
-                    list="editor-file-sets"
-                    value={chainBaseFs}
-                    onChange={(e) => setChainBaseFs(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label className="field-label">Slot / CSV</label>
-                  <input
-                    className="input mono"
-                    list="chain-base-slots"
-                    value={chainBaseSlot}
-                    onChange={(e) => setChainBaseSlot(e.target.value)}
-                    placeholder="e.g. equipment_info"
-                  />
-                  <datalist id="chain-base-slots">
-                    {slotsForFileSet(chainBaseFs).map((s) => (
-                      <option key={s} value={s} />
-                    ))}
-                  </datalist>
-                </div>
-                <div>
-                  <label className="field-label">
-                    Keep Columns (blank = all)
-                  </label>
-                  <input
-                    className="input mono"
-                    value={chainBaseCols}
-                    onChange={(e) => setChainBaseCols(e.target.value)}
-                    placeholder="col1, col2"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Joined Tables (Table 2, Table 3, ...) */}
-            {chainSteps.map((step, idx) => {
-              const stepSlotListId = `chain-step-slots-${idx}`;
-              const stepSlots = slotsForFileSet(step.file_set);
-              return (
-                <div
-                  key={idx}
-                  className="report-card"
-                  style={{
-                    marginBottom: 12,
-                    borderLeft: "3px solid var(--accent)",
-                  }}
-                >
-                  <div
-                    className="row-flex"
-                    style={{
-                      justifyContent: "space-between",
-                      marginBottom: 8,
-                    }}
-                  >
-                    <div
-                      className="field-label"
-                      style={{ marginBottom: 0, color: "var(--text)" }}
-                    >
-                      Step {idx + 1} → Join Table {idx + 2}
-                    </div>
-                    <button
-                      className="btn btn-sm"
-                      disabled={chainSteps.length <= 1}
-                      onClick={() =>
-                        setChainSteps((prev) =>
-                          prev.filter((_, i) => i !== idx)
-                        )
-                      }
-                    >
-                      <Trash2 size={12} /> Remove Table
-                    </button>
-                  </div>
-
-                  <div className="grid-3" style={{ marginBottom: 10 }}>
-                    <div>
-                      <label className="field-label">Join Type</label>
-                      <select
-                        className="select"
-                        value={step.join_type}
-                        onChange={(e) =>
-                          setChainSteps((prev) =>
-                            prev.map((item, i) =>
-                              i === idx
-                                ? { ...item, join_type: e.target.value }
-                                : item
-                            )
-                          )
-                        }
-                      >
-                        <option value="left">left</option>
-                        <option value="inner">inner</option>
-                        <option value="anti">anti</option>
-                        <option value="semi">semi</option>
-                        <option value="right">right</option>
-                        <option value="full">full</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="field-label">File Set</label>
-                      <input
-                        className="input"
-                        list="editor-file-sets"
-                        value={step.file_set}
-                        onChange={(e) =>
-                          setChainSteps((prev) =>
-                            prev.map((item, i) =>
-                              i === idx
-                                ? { ...item, file_set: e.target.value }
-                                : item
-                            )
-                          )
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Slot / CSV</label>
-                      <input
-                        className="input mono"
-                        list={stepSlotListId}
-                        value={step.slot}
-                        onChange={(e) =>
-                          setChainSteps((prev) =>
-                            prev.map((item, i) =>
-                              i === idx ? { ...item, slot: e.target.value } : item
-                            )
-                          )
-                        }
-                        placeholder={`e.g. table_${idx + 2}`}
-                      />
-                      <datalist id={stepSlotListId}>
-                        {stepSlots.map((s) => (
-                          <option key={s} value={s} />
-                        ))}
-                      </datalist>
-                    </div>
-                  </div>
-
-                  <div style={{ marginBottom: 8 }}>
-                    <div
-                      className="row-flex"
-                      style={{
-                        justifyContent: "space-between",
-                        marginBottom: 4,
-                      }}
-                    >
-                      <label className="field-label" style={{ marginBottom: 0 }}>
-                        Join Keys (Left / Previous Result = Table {idx + 2})
-                      </label>
-                      <button
-                        className="btn btn-sm"
-                        onClick={() =>
-                          setChainSteps((prev) =>
-                            prev.map((item, i) =>
-                              i === idx
-                                ? {
-                                    ...item,
-                                    keys: [
-                                      ...item.keys,
-                                      {
-                                        left: "",
-                                        right: "",
-                                        trim: true,
-                                        case_insensitive: false,
-                                      },
-                                    ],
-                                  }
-                                : item
-                            )
-                          )
-                        }
-                      >
-                        <Plus size={12} /> Add Key
-                      </button>
-                    </div>
-
-                    {step.keys.map((k, kIdx) => (
-                      <div
-                        key={kIdx}
-                        className="row-flex"
-                        style={{ marginBottom: 6, flexWrap: "nowrap" }}
-                      >
-                        <input
-                          className="input mono"
-                          value={k.left}
-                          placeholder="left_col"
-                          onChange={(e) =>
-                            setChainSteps((prev) =>
-                              prev.map((item, i) =>
-                                i === idx
-                                  ? {
-                                      ...item,
-                                      keys: item.keys.map((kk, ki) =>
-                                        ki === kIdx
-                                          ? { ...kk, left: e.target.value }
-                                          : kk
-                                      ),
-                                    }
-                                  : item
-                              )
-                            )
-                          }
-                        />
-                        <span>=</span>
-                        <input
-                          className="input mono"
-                          value={k.right}
-                          placeholder="right_col"
-                          onChange={(e) =>
-                            setChainSteps((prev) =>
-                              prev.map((item, i) =>
-                                i === idx
-                                  ? {
-                                      ...item,
-                                      keys: item.keys.map((kk, ki) =>
-                                        ki === kIdx
-                                          ? { ...kk, right: e.target.value }
-                                          : kk
-                                      ),
-                                    }
-                                  : item
-                              )
-                            )
-                          }
-                        />
-                        <label
-                          className="row-flex"
-                          style={{ fontSize: 11, gap: 4 }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={k.trim}
-                            onChange={(e) =>
-                              setChainSteps((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx
-                                    ? {
-                                        ...item,
-                                        keys: item.keys.map((kk, ki) =>
-                                          ki === kIdx
-                                            ? { ...kk, trim: e.target.checked }
-                                            : kk
-                                        ),
-                                      }
-                                    : item
-                                )
-                              )
-                            }
-                          />
-                          trim
-                        </label>
-                        <label
-                          className="row-flex"
-                          style={{ fontSize: 11, gap: 4 }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={k.case_insensitive}
-                            onChange={(e) =>
-                              setChainSteps((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx
-                                    ? {
-                                        ...item,
-                                        keys: item.keys.map((kk, ki) =>
-                                          ki === kIdx
-                                            ? {
-                                                ...kk,
-                                                case_insensitive:
-                                                  e.target.checked,
-                                              }
-                                            : kk
-                                        ),
-                                      }
-                                    : item
-                                )
-                              )
-                            }
-                          />
-                          ci
-                        </label>
-                        <button
-                          className="btn btn-sm"
-                          disabled={step.keys.length <= 1}
-                          onClick={() =>
-                            setChainSteps((prev) =>
-                              prev.map((item, i) =>
-                                i === idx
-                                  ? {
-                                      ...item,
-                                      keys: item.keys.filter(
-                                        (_, ki) => ki !== kIdx
-                                      ),
-                                    }
-                                  : item
-                              )
-                            )
-                          }
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div>
-                    <label className="field-label">
-                      Keep Columns from Table {idx + 2} (blank = all columns)
-                    </label>
-                    <input
-                      className="input mono"
-                      value={step.right_select_cols}
-                      onChange={(e) =>
-                        setChainSteps((prev) =>
-                          prev.map((item, i) =>
-                            i === idx
-                              ? { ...item, right_select_cols: e.target.value }
-                              : item
-                          )
-                        )
-                      }
-                      placeholder="optional: colA, colB"
-                    />
-                  </div>
-                </div>
-              );
-            })}
-
-            <div style={{ marginBottom: 14 }}>
-              <button
-                className="btn"
-                onClick={() =>
-                  setChainSteps((prev) => [
-                    ...prev,
-                    {
-                      join_type: "left",
-                      file_set: defaultFs,
-                      slot: "",
-                      keys: [
-                        {
-                          left: "",
-                          right: "",
-                          trim: true,
-                          case_insensitive: false,
-                        },
-                      ],
-                      right_select_cols: "",
-                    },
-                  ])
-                }
-              >
-                <Plus size={14} /> Add Another Table (Table{" "}
-                {chainSteps.length + 2})
-              </button>
-            </div>
-
-            <div>
-              <div className="field-label">
-                Generated Chained Rules JSON Preview ({generatedChainRules.length}{" "}
-                steps)
-              </div>
-              <div className="code-block" style={{ maxHeight: 240 }}>
-                {JSON.stringify(generatedChainRules, null, 2)}
-              </div>
-            </div>
-          </div>
+        {editorMode === "sql" ? (
+          <RuleGenerator
+            workspace={workspace}
+            activeFileSet={activeFileSet}
+            folderCsvs={folderCsvs}
+            onConfigReload={onConfigReload}
+            incomingSql={incomingSql}
+          />
         ) : (
           <div className="card">
             <div className="card-header">
               <div>
                 <h2 className="card-title">
-                  {originalName
-                    ? `Editing Rule: ${originalName}`
-                    : "New Join Rule"}
+                  {isMultiTableChain
+                    ? `Multi-Table Join Chain (${extraChainSteps.length + 2} Tables)`
+                    : originalName
+                      ? `Editing Rule: ${originalName}`
+                      : "New Join Rule"}
                 </h2>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  Missing slots are automatically registered in{" "}
-                  <code>config/file_sets.json</code> when saving.
+                  {isMultiTableChain
+                    ? "Saves ordered save_as → from_output steps automatically. Remove extra tables to save as a single 2-table rule."
+                    : "Start with 2 tables (or click Add Another Table below to chain 3+ tables). Missing slots auto-register in config/file_sets.json."}
                 </div>
               </div>
               <div className="row-flex">
-                {originalName && (
+                {originalName && !isMultiTableChain && (
                   <>
                     <button
                       className="btn btn-sm"
@@ -1521,19 +1094,72 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
                 <button
                   className="btn btn-sm"
                   disabled={saving}
-                  onClick={() => handleSaveSingle("local_overrides.json")}
+                  onClick={() => handleSaveVisual("local_overrides.json")}
                 >
-                  <Save size={14} /> Save to local_overrides.json
+                  <Save size={14} />{" "}
+                  {isMultiTableChain
+                    ? `Save Chain to local_overrides.json`
+                    : "Save to local_overrides.json"}
                 </button>
                 <button
                   className="btn btn-sm btn-primary"
                   disabled={saving}
-                  onClick={() => handleSaveSingle("join_rules.json")}
+                  onClick={() => handleSaveVisual("join_rules.json")}
                 >
-                  <Save size={14} /> Save to join_rules.json
+                  <Save size={14} />{" "}
+                  {isMultiTableChain
+                    ? `Save Chain (${generatedChainRules.length} Steps)`
+                    : "Save to join_rules.json"}
                 </button>
               </div>
             </div>
+
+            {isMultiTableChain && (
+              <div
+                className="report-card"
+                style={{
+                  marginBottom: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <span
+                  className="chip"
+                  style={{
+                    border: "1px solid var(--accent)",
+                    fontWeight: 700,
+                  }}
+                >
+                  1. {left.from_output || left.slot || "Table 1"}
+                </span>
+                <span
+                  className="row-flex muted"
+                  style={{ gap: 4, fontSize: 11 }}
+                >
+                  <ArrowRight size={13} />
+                  {joinType.toUpperCase()}
+                </span>
+                <span className="chip" style={{ fontWeight: 700 }}>
+                  2. {right.from_output || right.slot || "Table 2"}
+                </span>
+                {extraChainSteps.map((st, idx) => (
+                  <React.Fragment key={idx}>
+                    <span
+                      className="row-flex muted"
+                      style={{ gap: 4, fontSize: 11 }}
+                    >
+                      <ArrowRight size={13} />
+                      {st.join_type.toUpperCase()}
+                    </span>
+                    <span className="chip" style={{ fontWeight: 700 }}>
+                      {idx + 3}. {st.slot || `Table ${idx + 3}`}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
 
             <datalist id="editor-rule-groups">
               {existingGroups.map((g) => (
@@ -1741,6 +1367,347 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
               </div>
             </div>
 
+            {/* Optional inline Table 3+ chained joins */}
+            {sqlQuery.trim().length === 0 && (
+              <>
+                {extraChainSteps.map((step, idx) => {
+                  const tableNum = idx + 3;
+                  const stepSlotListId = `unified-chain-slots-${idx}`;
+                  const stepSlots = slotsForFileSet(step.file_set);
+                  return (
+                    <div
+                      key={idx}
+                      className="report-card"
+                      style={{
+                        marginBottom: 12,
+                        borderLeft: "3px solid var(--accent)",
+                      }}
+                    >
+                      <div
+                        className="row-flex"
+                        style={{
+                          justifyContent: "space-between",
+                          marginBottom: 8,
+                        }}
+                      >
+                        <div
+                          className="field-label"
+                          style={{ marginBottom: 0, color: "var(--text)" }}
+                        >
+                          Step {idx + 2} → Chain Table {tableNum}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setExtraChainSteps((prev) =>
+                              prev.filter((_, i) => i !== idx)
+                            )
+                          }
+                        >
+                          <Trash2 size={12} /> Remove Table
+                        </button>
+                      </div>
+
+                      <div className="grid-3" style={{ marginBottom: 10 }}>
+                        <div>
+                          <label className="field-label">Join Type</label>
+                          <select
+                            className="select"
+                            value={step.join_type}
+                            onChange={(e) =>
+                              setExtraChainSteps((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, join_type: e.target.value }
+                                    : item
+                                )
+                              )
+                            }
+                          >
+                            <option value="left">left</option>
+                            <option value="inner">inner</option>
+                            <option value="anti">anti</option>
+                            <option value="semi">semi</option>
+                            <option value="right">right</option>
+                            <option value="full">full</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="field-label">File Set</label>
+                          <input
+                            className="input"
+                            list="editor-file-sets"
+                            value={step.file_set}
+                            onChange={(e) =>
+                              setExtraChainSteps((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, file_set: e.target.value }
+                                    : item
+                                )
+                              )
+                            }
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">Slot / CSV</label>
+                          <input
+                            className="input mono"
+                            list={stepSlotListId}
+                            value={step.slot}
+                            onChange={(e) =>
+                              setExtraChainSteps((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, slot: e.target.value }
+                                    : item
+                                )
+                              )
+                            }
+                            placeholder={`e.g. table_${tableNum}`}
+                          />
+                          <datalist id={stepSlotListId}>
+                            {stepSlots.map((s) => (
+                              <option key={s} value={s} />
+                            ))}
+                          </datalist>
+                        </div>
+                      </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <div
+                          className="row-flex"
+                          style={{
+                            justifyContent: "space-between",
+                            marginBottom: 4,
+                          }}
+                        >
+                          <label
+                            className="field-label"
+                            style={{ marginBottom: 0 }}
+                          >
+                            Join Keys (Previous Result = Table {tableNum})
+                          </label>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setExtraChainSteps((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? {
+                                        ...item,
+                                        keys: [
+                                          ...item.keys,
+                                          {
+                                            left: "",
+                                            right: "",
+                                            trim: true,
+                                            case_insensitive: false,
+                                          },
+                                        ],
+                                      }
+                                    : item
+                                )
+                              )
+                            }
+                          >
+                            <Plus size={12} /> Add Key
+                          </button>
+                        </div>
+
+                        {step.keys.map((k, kIdx) => (
+                          <div
+                            key={kIdx}
+                            className="row-flex"
+                            style={{ marginBottom: 6, flexWrap: "nowrap" }}
+                          >
+                            <input
+                              className="input mono"
+                              value={k.left}
+                              placeholder="left_col"
+                              onChange={(e) =>
+                                setExtraChainSteps((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? {
+                                          ...item,
+                                          keys: item.keys.map((kk, ki) =>
+                                            ki === kIdx
+                                              ? { ...kk, left: e.target.value }
+                                              : kk
+                                          ),
+                                        }
+                                      : item
+                                  )
+                                )
+                              }
+                            />
+                            <span>=</span>
+                            <input
+                              className="input mono"
+                              value={k.right}
+                              placeholder="right_col"
+                              onChange={(e) =>
+                                setExtraChainSteps((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? {
+                                          ...item,
+                                          keys: item.keys.map((kk, ki) =>
+                                            ki === kIdx
+                                              ? { ...kk, right: e.target.value }
+                                              : kk
+                                          ),
+                                        }
+                                      : item
+                                  )
+                                )
+                              }
+                            />
+                            <label
+                              className="row-flex"
+                              style={{ fontSize: 11, gap: 4 }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={k.trim}
+                                onChange={(e) =>
+                                  setExtraChainSteps((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? {
+                                            ...item,
+                                            keys: item.keys.map((kk, ki) =>
+                                              ki === kIdx
+                                                ? {
+                                                    ...kk,
+                                                    trim: e.target.checked,
+                                                  }
+                                                : kk
+                                            ),
+                                          }
+                                        : item
+                                    )
+                                  )
+                                }
+                              />
+                              trim
+                            </label>
+                            <label
+                              className="row-flex"
+                              style={{ fontSize: 11, gap: 4 }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={k.case_insensitive}
+                                onChange={(e) =>
+                                  setExtraChainSteps((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? {
+                                            ...item,
+                                            keys: item.keys.map((kk, ki) =>
+                                              ki === kIdx
+                                                ? {
+                                                    ...kk,
+                                                    case_insensitive:
+                                                      e.target.checked,
+                                                  }
+                                                : kk
+                                            ),
+                                          }
+                                        : item
+                                    )
+                                  )
+                                }
+                              />
+                              ci
+                            </label>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={step.keys.length <= 1}
+                              onClick={() =>
+                                setExtraChainSteps((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? {
+                                          ...item,
+                                          keys: item.keys.filter(
+                                            (_, ki) => ki !== kIdx
+                                          ),
+                                        }
+                                      : item
+                                  )
+                                )
+                              }
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div>
+                        <label className="field-label">
+                          Keep Columns from Table {tableNum} (blank = all
+                          columns)
+                        </label>
+                        <input
+                          className="input mono"
+                          value={step.right_select_cols}
+                          onChange={(e) =>
+                            setExtraChainSteps((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? {
+                                      ...item,
+                                      right_select_cols: e.target.value,
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          placeholder="optional: colA, colB"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <div style={{ marginBottom: 12 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      setExtraChainSteps((prev) => [
+                        ...prev,
+                        {
+                          join_type: "left",
+                          file_set: defaultFs,
+                          slot: "",
+                          keys: [
+                            {
+                              left: "",
+                              right: "",
+                              trim: true,
+                              case_insensitive: false,
+                            },
+                          ],
+                          right_select_cols: "",
+                        },
+                      ])
+                    }
+                  >
+                    <Plus size={13} /> Add Another Table (Table{" "}
+                    {extraChainSteps.length + 3})
+                  </button>
+                </div>
+              </>
+            )}
+
             <div className="report-card" style={{ marginBottom: 12 }}>
               <div className="field-label">
                 Pre-Analysis Checks &amp; Pass / Fail Condition
@@ -1849,9 +1816,17 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
             </div>
 
             <div>
-              <div className="field-label">Live JSON Preview</div>
+              <div className="field-label">
+                {isMultiTableChain
+                  ? `Live Chained Rules JSON Preview (${generatedChainRules.length} steps)`
+                  : "Live JSON Preview"}
+              </div>
               <div className="code-block" style={{ maxHeight: 220 }}>
-                {JSON.stringify(draftRule, null, 2)}
+                {JSON.stringify(
+                  isMultiTableChain ? generatedChainRules : draftRule,
+                  null,
+                  2
+                )}
               </div>
             </div>
           </div>

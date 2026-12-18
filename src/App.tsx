@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpCircle,
-  Code2,
   Copy,
   Database,
   FilePenLine,
@@ -25,7 +24,6 @@ import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
 import { JoinRunner } from "./pages/JoinRunner";
 import { RuleEditor } from "./pages/RuleEditor";
-import { RuleGenerator } from "./pages/RuleGenerator";
 import {
   ActiveTab,
   ExplorerSqlLaunchRequest,
@@ -412,18 +410,11 @@ export const App: React.FC = () => {
             Join Runner
           </button>
           <button
-            className={`nav-tab ${activeTab === "editor" ? "active" : ""}`}
-            onClick={() => setActiveTab("editor")}
+            className={`nav-tab ${activeTab === "rules" ? "active" : ""}`}
+            onClick={() => setActiveTab("rules")}
           >
             <FilePenLine size={15} />
-            Rule Editor
-          </button>
-          <button
-            className={`nav-tab ${activeTab === "generator" ? "active" : ""}`}
-            onClick={() => setActiveTab("generator")}
-          >
-            <Code2 size={15} />
-            SQL Rule Generator
+            Rules
           </button>
         </nav>
 
@@ -531,7 +522,7 @@ export const App: React.FC = () => {
             launchRequest={explorerLaunch}
             onSaveAsRule={(sql) => {
               setGeneratorSqlSeed({ id: Date.now(), sql });
-              setActiveTab("generator");
+              setActiveTab("rules");
             }}
           />
         </div>
@@ -551,17 +542,8 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === "editor" && (
+        {activeTab === "rules" && (
           <RuleEditor
-            workspace={workspace}
-            activeFileSet={session.active_file_set}
-            folderCsvs={folderCsvs}
-            onConfigReload={loadConfig}
-          />
-        )}
-
-        {activeTab === "generator" && (
-          <RuleGenerator
             workspace={workspace}
             activeFileSet={session.active_file_set}
             folderCsvs={folderCsvs}
@@ -577,8 +559,7 @@ export const App: React.FC = () => {
           isSessionConfigured ||
           activeTab === "explorer" ||
           activeTab === "compare" ||
-          activeTab === "generator" ||
-          activeTab === "editor"
+          activeTab === "rules"
         }
         configDir={workspace?.config_dir ?? null}
         configError={configError}

@@ -350,5 +350,4 @@ export type ActiveTab =
   | "explorer"
   | "compare"
   | "runner"
-  | "editor"
-  | "generator";
+  | "rules";

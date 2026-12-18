@@ -3509,6 +3509,9 @@ pub fn compare_two_csvs_impl(
 
     let ui_cap = max_diff_rows.clamp(1, 5000);
     let mut ui_rows: Vec<CsvDiffRow> = Vec::new();
+    let mut ui_modified_count = 0usize;
+    let mut ui_removed_count = 0usize;
+    let mut ui_added_count = 0usize;
 
     // Full export buffers (written to Parquet so user can export full diff to CSV/Excel)
     let mut exp_status: Vec<String> = Vec::new();
@@ -3547,7 +3550,13 @@ pub fn compare_two_csvs_impl(
             exp_col_vals[c].push(cell);
         }
 
-        if ui_rows.len() < ui_cap {
+        let bucket_count = match status {
+            "added" => &mut ui_added_count,
+            "removed" => &mut ui_removed_count,
+            _ => &mut ui_modified_count,
+        };
+        if *bucket_count < ui_cap {
+            *bucket_count += 1;
             ui_rows.push(CsvDiffRow {
                 status: status.to_string(),
                 left_row_num: l_num,

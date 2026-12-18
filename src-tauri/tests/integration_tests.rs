@@ -1618,6 +1618,20 @@ fn test_compare_two_csvs_key_and_row_modes() {
     .unwrap();
     assert_eq!(row_diff.modified_count, 3);
     assert_eq!(row_diff.unchanged_count, 0);
+
+    // 3. Per-status preview cap: even with max_diff_rows = 1, modified, removed, AND added rows
+    // must each appear in `rows` instead of modified starving added rows.
+    let capped = tat_csv_analyser_lib::engine::compare_two_csvs_impl(
+        left_path.to_str().unwrap(),
+        right_path.to_str().unwrap(),
+        &["EQPT_ID".to_string()],
+        true,
+        1,
+    )
+    .unwrap();
+    assert!(capped.rows.iter().any(|r| r.status == "modified"));
+    assert!(capped.rows.iter().any(|r| r.status == "removed"));
+    assert!(capped.rows.iter().any(|r| r.status == "added"));
 }
 
 #[test]
