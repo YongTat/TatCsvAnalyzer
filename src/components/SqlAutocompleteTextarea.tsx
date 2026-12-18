@@ -44,6 +44,10 @@ const SQL_KEYWORDS = [
   "HAVING",
   "LIMIT",
   "DISTINCT",
+  "UNION",
+  "UNION ALL",
+  "INTERSECT",
+  "EXCEPT",
   "ASC",
   "DESC",
   "AS",
@@ -64,8 +68,137 @@ const SQL_FUNCTIONS = [
   { label: "LOWER()", insertText: "LOWER(" },
   { label: "UPPER()", insertText: "UPPER(" },
   { label: "COALESCE()", insertText: "COALESCE(" },
+  { label: "NULLIF()", insertText: "NULLIF(" },
+  { label: "SUBSTRING()", insertText: "SUBSTRING(" },
+  { label: "STRPOS()", insertText: "STRPOS(" },
   { label: "CAST()", insertText: "CAST(" },
 ];
+
+interface OracleSqlHint {
+  id: string;
+  oracle: string;
+  polars: string;
+  detect: RegExp;
+  replaceRegex?: RegExp;
+  replaceWith?: string;
+}
+
+const ORACLE_HINTS: OracleSqlHint[] = [
+  {
+    id: "minus",
+    oracle: "MINUS",
+    polars: "EXCEPT",
+    detect: /\bMINUS\b/i,
+    replaceRegex: /\bMINUS\b/gi,
+    replaceWith: "EXCEPT",
+  },
+  {
+    id: "nvl",
+    oracle: "NVL(a, b)",
+    polars: "COALESCE(a, b)",
+    detect: /\bNVL\s*\(/i,
+    replaceRegex: /\bNVL\s*\(/gi,
+    replaceWith: "COALESCE(",
+  },
+  {
+    id: "nvl2",
+    oracle: "NVL2(x, a, b)",
+    polars: "CASE WHEN x IS NOT NULL THEN a ELSE b END",
+    detect: /\bNVL2\s*\(/i,
+  },
+  {
+    id: "decode",
+    oracle: "DECODE(x, ...)",
+    polars: "CASE WHEN x = ... THEN ... ELSE ... END",
+    detect: /\bDECODE\s*\(/i,
+  },
+  {
+    id: "rownum",
+    oracle: "ROWNUM <= N",
+    polars: "LIMIT N",
+    detect: /\bROWNUM\b/i,
+  },
+  {
+    id: "plus_join",
+    oracle: "(+) outer join",
+    polars: "LEFT JOIN ... ON ...",
+    detect: /\(\+\)/,
+  },
+  {
+    id: "sysdate",
+    oracle: "SYSDATE",
+    polars: "CURRENT_DATE",
+    detect: /\bSYSDATE\b/i,
+    replaceRegex: /\bSYSDATE\b/gi,
+    replaceWith: "CURRENT_DATE",
+  },
+  {
+    id: "to_date",
+    oracle: "TO_DATE(...)",
+    polars: "CAST(col AS DATE) or STRPTIME(col, '%Y-%m-%d')",
+    detect: /\bTO_DATE\s*\(/i,
+  },
+  {
+    id: "to_char",
+    oracle: "TO_CHAR(...)",
+    polars: "CAST(col AS VARCHAR) or STRFTIME(col, ...)",
+    detect: /\bTO_CHAR\s*\(/i,
+  },
+  {
+    id: "to_number",
+    oracle: "TO_NUMBER(...)",
+    polars: "CAST(col AS DOUBLE)",
+    detect: /\bTO_NUMBER\s*\(/i,
+  },
+  {
+    id: "instr",
+    oracle: "INSTR(s, sub)",
+    polars: "STRPOS(s, sub)",
+    detect: /\bINSTR\s*\(/i,
+    replaceRegex: /\bINSTR\s*\(/gi,
+    replaceWith: "STRPOS(",
+  },
+  {
+    id: "substr",
+    oracle: "SUBSTR(...)",
+    polars: "SUBSTRING(...)",
+    detect: /\bSUBSTR\s*\(/i,
+    replaceRegex: /\bSUBSTR\s*\(/gi,
+    replaceWith: "SUBSTRING(",
+  },
+  {
+    id: "listagg",
+    oracle: "LISTAGG(...)",
+    polars: "STRING_AGG(col, ',')",
+    detect: /\bLISTAGG\s*\(/i,
+  },
+  {
+    id: "dual",
+    oracle: "FROM DUAL",
+    polars: "omit FROM DUAL (e.g. SELECT 1 + 1)",
+    detect: /\bFROM\s+DUAL\b/i,
+  },
+];
+
+function stripSqlStringsAndComments(sql: string): string {
+  return sql
+    .replace(/'(?:''|[^'])*'/g, "''")
+    .replace(/--[^\n]*/g, "");
+}
+
+function replaceOutsideSqlStrings(
+  sql: string,
+  pattern: RegExp,
+  replacement: string
+): string {
+  // Split preserving single-quoted string literals so we never mutate string values
+  const parts = sql.split(/('(?:''|[^'])*')/g);
+  return parts
+    .map((part, idx) =>
+      idx % 2 === 1 ? part : part.replace(pattern, replacement)
+    )
+    .join("");
+}
 
 const SKIP_ALIAS_KEYWORDS = new Set([
   "WHERE",
@@ -476,159 +609,236 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     KW: "#a78bfa",
   };
 
-  return (
-    <div style={{ position: "relative" }}>
-      <textarea
-        ref={setRefs}
-        className="textarea mono"
-        spellCheck={false}
-        rows={rows}
-        value={value}
-        onChange={(e) => {
-          const nextVal = e.target.value;
-          const nextPos = e.target.selectionStart ?? nextVal.length;
-          onChange(nextVal);
-          setCaret(nextPos);
-          setManualOpen(false);
-          const nextCtx = getCursorContext(nextVal, nextPos);
-          setOpen(
-            nextCtx.mode === "qualified" ||
-              nextCtx.mode === "table" ||
-              nextCtx.prefix.length >= 1
-          );
-        }}
-        onClick={(e) => {
-          setCaret(e.currentTarget.selectionStart ?? value.length);
-        }}
-        onKeyUp={(e) => {
-          if (
-            e.key !== "ArrowDown" &&
-            e.key !== "ArrowUp" &&
-            e.key !== "Enter" &&
-            e.key !== "Tab" &&
-            e.key !== "Escape"
-          ) {
-            setCaret(e.currentTarget.selectionStart ?? value.length);
-          }
-        }}
-        onKeyDown={handleKeyDown}
-        onBlur={() => {
-          window.setTimeout(() => {
-            setOpen(false);
-            setManualOpen(false);
-          }, 150);
-        }}
-        placeholder={placeholder}
-      />
+  const matchedOracleHints = useMemo(() => {
+    const cleaned = stripSqlStringsAndComments(value);
+    if (!cleaned.trim()) return [];
+    return ORACLE_HINTS.filter((h) => h.detect.test(cleaned));
+  }, [value]);
 
-      {shouldShow && (
-        <div
-          onMouseMove={() => {
-            usingKeyboardRef.current = false;
+  return (
+    <div>
+      <div style={{ position: "relative" }}>
+        <textarea
+          ref={setRefs}
+          className="textarea mono"
+          spellCheck={false}
+          rows={rows}
+          value={value}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            const nextPos = e.target.selectionStart ?? nextVal.length;
+            onChange(nextVal);
+            setCaret(nextPos);
+            setManualOpen(false);
+            const nextCtx = getCursorContext(nextVal, nextPos);
+            setOpen(
+              nextCtx.mode === "qualified" ||
+                nextCtx.mode === "table" ||
+                nextCtx.prefix.length >= 1
+            );
           }}
-          style={{
-            position: "absolute",
-            left: 0,
-            top: "calc(100% + 4px)",
-            minWidth: 320,
-            maxWidth: 460,
-            maxHeight: 240,
-            overflowY: "auto",
-            zIndex: 1500,
-            background: "#0f172a",
-            border: "1px solid var(--accent)",
-            borderRadius: 8,
-            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.6)",
+          onClick={(e) => {
+            setCaret(e.currentTarget.selectionStart ?? value.length);
           }}
-        >
+          onKeyUp={(e) => {
+            if (
+              e.key !== "ArrowDown" &&
+              e.key !== "ArrowUp" &&
+              e.key !== "Enter" &&
+              e.key !== "Tab" &&
+              e.key !== "Escape"
+            ) {
+              setCaret(e.currentTarget.selectionStart ?? value.length);
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          onBlur={() => {
+            window.setTimeout(() => {
+              setOpen(false);
+              setManualOpen(false);
+            }, 150);
+          }}
+          placeholder={placeholder}
+        />
+
+        {shouldShow && (
           <div
-            className="row-flex muted"
+            onMouseMove={() => {
+              usingKeyboardRef.current = false;
+            }}
             style={{
-              position: "sticky",
-              top: 0,
-              zIndex: 1,
-              justifyContent: "space-between",
-              padding: "4px 10px",
-              fontSize: 10,
-              borderBottom: "1px solid var(--border)",
-              background: "#162033",
+              position: "absolute",
+              left: 0,
+              top: "calc(100% + 4px)",
+              minWidth: 320,
+              maxWidth: 460,
+              maxHeight: 240,
+              overflowY: "auto",
+              zIndex: 1500,
+              background: "#0f172a",
+              border: "1px solid var(--accent)",
+              borderRadius: 8,
+              boxShadow: "0 12px 28px rgba(0, 0, 0, 0.6)",
             }}
           >
-            <span>
-              {ctx.mode === "qualified"
-                ? `Columns for ${ctx.qualifier}`
-                : ctx.mode === "table"
-                  ? "Tables (Open Tabs & Working Folder)"
-                  : "SQL Suggestions"}
-            </span>
-            <span>↑↓ · Tab/Enter to accept · Esc</span>
-          </div>
+            <div
+              className="row-flex muted"
+              style={{
+                position: "sticky",
+                top: 0,
+                zIndex: 1,
+                justifyContent: "space-between",
+                padding: "4px 10px",
+                fontSize: 10,
+                borderBottom: "1px solid var(--border)",
+                background: "#162033",
+              }}
+            >
+              <span>
+                {ctx.mode === "qualified"
+                  ? `Columns for ${ctx.qualifier}`
+                  : ctx.mode === "table"
+                    ? "Tables (Open Tabs & Working Folder)"
+                    : "SQL Suggestions"}
+              </span>
+              <span>↑↓ · Tab/Enter to accept · Esc</span>
+            </div>
 
-          {suggestions.map((item, idx) => {
-            const active = idx === highlightIdx;
-            return (
-              <button
-                key={`${item.kind}-${item.label}-${idx}`}
-                ref={(el) => {
-                  itemRefs.current[idx] = el;
-                }}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applySuggestion(item);
-                }}
-                onMouseEnter={() => {
-                  if (!usingKeyboardRef.current) {
-                    setHighlightIdx(idx);
-                  }
-                }}
+            {suggestions.map((item, idx) => {
+              const active = idx === highlightIdx;
+              return (
+                <button
+                  key={`${item.kind}-${item.label}-${idx}`}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(item);
+                  }}
+                  onMouseEnter={() => {
+                    if (!usingKeyboardRef.current) {
+                      setHighlightIdx(idx);
+                    }
+                  }}
+                  style={{
+                    width: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "6px 10px",
+                    border: "none",
+                    borderLeft: active
+                      ? "3px solid var(--accent)"
+                      : "3px solid transparent",
+                    borderBottom: "1px solid rgba(51, 65, 85, 0.3)",
+                    background: active
+                      ? "rgba(56, 189, 248, 0.24)"
+                      : "transparent",
+                    color: "var(--text)",
+                    fontFamily: "var(--font-mono)",
+                    fontSize: 12,
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                >
+                  <span className="row-flex" style={{ gap: 8 }}>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        fontWeight: 700,
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        border: `1px solid ${badgeColor[item.kind]}`,
+                        color: badgeColor[item.kind],
+                        minWidth: 38,
+                        textAlign: "center",
+                      }}
+                    >
+                      {item.kind}
+                    </span>
+                    <span>{item.label}</span>
+                  </span>
+                  {item.meta && (
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      {item.meta}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Oracle -> Polars SQL "Did you mean...?" helper */}
+      {matchedOracleHints.length > 0 && (
+        <div
+          style={{
+            marginTop: 6,
+            padding: "7px 10px",
+            borderRadius: 8,
+            border: "1px solid rgba(245, 158, 11, 0.4)",
+            background: "rgba(245, 158, 11, 0.08)",
+            fontSize: 11.5,
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "#fbbf24" }}>
+            Did you mean? (Polars SQL equivalents for Oracle syntax)
+          </div>
+          <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
+            {matchedOracleHints.map((h) => (
+              <span
+                key={h.id}
+                className="row-flex"
                 style={{
-                  width: "100%",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  padding: "6px 10px",
-                  border: "none",
-                  borderLeft: active
-                    ? "3px solid var(--accent)"
-                    : "3px solid transparent",
-                  borderBottom: "1px solid rgba(51, 65, 85, 0.3)",
-                  background: active
-                    ? "rgba(56, 189, 248, 0.24)"
-                    : "transparent",
-                  color: "var(--text)",
-                  fontFamily: "var(--font-mono)",
-                  fontSize: 12,
-                  cursor: "pointer",
-                  textAlign: "left",
+                  gap: 6,
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  background: "rgba(15, 23, 42, 0.65)",
+                  border: "1px solid rgba(245, 158, 11, 0.28)",
                 }}
               >
-                <span className="row-flex" style={{ gap: 8 }}>
-                  <span
-                    style={{
-                      fontSize: 9,
-                      fontWeight: 700,
-                      padding: "1px 5px",
-                      borderRadius: 4,
-                      border: `1px solid ${badgeColor[item.kind]}`,
-                      color: badgeColor[item.kind],
-                      minWidth: 38,
-                      textAlign: "center",
-                    }}
-                  >
-                    {item.kind}
-                  </span>
-                  <span>{item.label}</span>
+                <span className="mono" style={{ color: "#fda4af" }}>
+                  {h.oracle}
                 </span>
-                {item.meta && (
-                  <span className="muted" style={{ fontSize: 11 }}>
-                    {item.meta}
-                  </span>
+                <span className="muted">→</span>
+                <span className="mono" style={{ color: "#4ade80" }}>
+                  {h.polars}
+                </span>
+                {h.replaceRegex && h.replaceWith && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{
+                      padding: "1px 7px",
+                      fontSize: 10.5,
+                      height: 20,
+                      borderColor: "rgba(56, 189, 248, 0.45)",
+                      color: "#38bdf8",
+                    }}
+                    onClick={() => {
+                      onChange(
+                        replaceOutsideSqlStrings(
+                          value,
+                          h.replaceRegex!,
+                          h.replaceWith!
+                        )
+                      );
+                    }}
+                    title={`Replace ${h.oracle} with ${h.polars}`}
+                  >
+                    Replace
+                  </button>
                 )}
-              </button>
-            );
-          })}
+              </span>
+            ))}
+          </div>
         </div>
       )}
     </div>
