@@ -1661,16 +1661,53 @@ fn test_compare_two_folders_identical_changed_and_missing() {
     assert_eq!(res.entries[0].added_columns, vec!["NEW_COL"]);
 }
 
+#[test]
+fn test_explorer_sql_cross_tab_join() {
+    let tmp = tempdir().unwrap();
+    let part1 = tmp.path().join("orders_jan.csv");
+    let part2 = tmp.path().join("orders_feb.csv");
+    let targets = tmp.path().join("targets.csv");
 
+    fs::write(&part1, "ITEM_ID,QTY\nA1,10\nA2,20\n").unwrap();
+    fs::write(&part2, "ITEM_ID,QTY\nA3,30\n").unwrap();
+    fs::write(&targets, "ITEM_ID,TARGET_QTY\nA1,15\nA3,25\n").unwrap();
 
+    // Tab 1: Combined CSV tab (not backed by a single CSV on disk)
+    let combined = tat_csv_analyser_lib::engine::concat_matching_csvs_impl(
+        &[
+            part1.to_str().unwrap().to_string(),
+            part2.to_str().unwrap().to_string(),
+        ],
+        false,
+        true,
+    )
+    .unwrap();
 
+    // Tab 2: Another open tab, renamed by the user (including a space)
+    let target_profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(targets.to_str().unwrap()).unwrap();
 
+    let extra_tables = vec![tat_csv_analyser_lib::engine::ExtraSqlTable {
+        name: "target lookup".to_string(),
+        result_id: target_profile.result_id.clone(),
+    }];
 
+    // Join Tab 1 (primary `all_orders`) with Tab 2 (`"target lookup"`) without any folderPath
+    let sql_res = tat_csv_analyser_lib::engine::run_explorer_sql_with_extra_tables_impl(
+        &combined.profile.result_id,
+        "all_orders",
+        None,
+        "SELECT o.item_id, o.qty, t.target_qty FROM all_orders o INNER JOIN \"target lookup\" t ON o.item_id = t.item_id ORDER BY o.item_id",
+        &extra_tables,
+    )
+    .unwrap();
 
-
-
-
-
-
-
-
+    assert_eq!(sql_res.row_count, 2);
+    assert!(sql_res
+        .registered_tables
+        .iter()
+        .any(|t| t == "target lookup"));
+    let page = tat_csv_analyser_lib::engine::get_result_page_impl(&sql_res.result_id, 0, 10).unwrap();
+    assert_eq!(page.rows[0], vec!["A1", "10", "15"]);
+    assert_eq!(page.rows[1], vec!["A3", "30", "25"]);
+}

@@ -19,6 +19,9 @@ interface CsvExplorerTabsProps {
 interface ExplorerTabEntry {
   id: string;
   title: string;
+  customTableName?: string;
+  resultId?: string;
+  columns?: string[];
   loaded: boolean;
   launchRequest: ExplorerSqlLaunchRequest | null;
   initialProfile: SingleCsvProfilePayload | null;
@@ -43,7 +46,39 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
     },
   ]);
   const [activeTabId, setActiveTabId] = useState<string>("csv-tab-1");
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState<string>("");
   const [combineOpen, setCombineOpen] = useState<boolean>(false);
+
+  const startRenameTab = (tab: ExplorerTabEntry, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setActiveTabId(tab.id);
+    setEditingTabId(tab.id);
+    setEditingTitle(tab.title);
+  };
+
+  const commitRenameTab = () => {
+    if (!editingTabId) return;
+    const trimmed = editingTitle.trim();
+    if (trimmed) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === editingTabId
+            ? {
+                ...t,
+                title: trimmed,
+                customTableName: trimmed.replace(/\.csv$/i, ""),
+              }
+            : t
+        )
+      );
+    }
+    setEditingTabId(null);
+  };
+
+  const cancelRenameTab = () => {
+    setEditingTabId(null);
+  };
 
   const createNewTab = (initialLaunch: ExplorerSqlLaunchRequest | null = null) => {
     const id = `csv-tab-${nextIdRef.current++}`;
@@ -68,6 +103,8 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
             ? {
                 ...t,
                 title: result.profile.file_name,
+                resultId: result.profile.result_id,
+                columns: result.profile.columns,
                 loaded: true,
                 initialProfile: result.profile,
               }
@@ -81,6 +118,8 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
         {
           id,
           title: result.profile.file_name,
+          resultId: result.profile.result_id,
+          columns: result.profile.columns,
           loaded: true,
           launchRequest: null,
           initialProfile: result.profile,
@@ -118,12 +157,25 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
   const updateTabTitle = useCallback((tabId: string, title: string) => {
     setTabs((prev) =>
       prev.map((t) =>
-        t.id === tabId && (t.title !== title || !t.loaded)
-          ? { ...t, title, loaded: true }
+        t.id === tabId && (t.title !== title || !t.loaded || t.customTableName)
+          ? { ...t, title, customTableName: undefined, loaded: true }
           : t
       )
     );
   }, []);
+
+  const updateTabProfile = useCallback(
+    (tabId: string, resultId: string, columns: string[]) => {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.resultId !== resultId
+            ? { ...t, resultId, columns, loaded: true }
+            : t
+        )
+      );
+    },
+    []
+  );
 
   // When "Open in CSV Explorer" is clicked from Pre-Check, reuse an empty tab or open a new tab
   useEffect(() => {
@@ -175,10 +227,12 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
       >
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
+          const isEditing = tab.id === editingTabId;
           return (
             <div
               key={tab.id}
               onClick={() => setActiveTabId(tab.id)}
+              onDoubleClick={(e) => startRenameTab(tab, e)}
               role="tab"
               aria-selected={isActive}
               style={{
@@ -202,22 +256,52 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
                 flexShrink: 0,
                 maxWidth: 260,
               }}
-              title={tab.title}
+              title={`${tab.title} (double-click to rename)`}
             >
               <FileSpreadsheet
                 size={13}
                 color={isActive ? "#38bdf8" : "#94a3b8"}
                 style={{ flexShrink: 0 }}
               />
-              <span
-                className="mono"
-                style={{
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {tab.title}
-              </span>
+              {isEditing ? (
+                <input
+                  className="input mono"
+                  autoFocus
+                  value={editingTitle}
+                  onChange={(e) => setEditingTitle(e.target.value)}
+                  onFocus={(e) => e.target.select()}
+                  onBlur={commitRenameTab}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitRenameTab();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelRenameTab();
+                    }
+                  }}
+                  style={{
+                    width: 140,
+                    height: 22,
+                    padding: "1px 6px",
+                    fontSize: 12,
+                    color: "var(--text)",
+                    background: "var(--bg)",
+                    borderColor: "var(--accent)",
+                  }}
+                />
+              ) : (
+                <span
+                  className="mono"
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {tab.title}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={(e) => closeTab(tab.id, e)}
@@ -271,21 +355,35 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
       </div>
 
       {/* Keep every open CSV tab mounted so switching tabs is instant with zero reload */}
-      {tabs.map((tab) => (
-        <div
-          key={tab.id}
-          style={{ display: tab.id === activeTabId ? "block" : "none" }}
-        >
-          <CsvExplorer
-            folderPath={folderPath}
-            folderCsvs={folderCsvs}
-            launchRequest={tab.launchRequest}
-            initialProfile={tab.initialProfile}
-            onSaveAsRule={onSaveAsRule}
-            onTitleChange={(title) => updateTabTitle(tab.id, title)}
-          />
-        </div>
-      ))}
+      {tabs.map((tab) => {
+        const otherOpenTables = tabs
+          .filter((other) => other.id !== tab.id && other.resultId)
+          .map((other) => ({
+            name: (other.customTableName || other.title).replace(/\.csv$/i, ""),
+            result_id: other.resultId!,
+            columns: other.columns ?? [],
+          }));
+        return (
+          <div
+            key={tab.id}
+            style={{ display: tab.id === activeTabId ? "block" : "none" }}
+          >
+            <CsvExplorer
+              folderPath={folderPath}
+              folderCsvs={folderCsvs}
+              launchRequest={tab.launchRequest}
+              initialProfile={tab.initialProfile}
+              externalTableName={tab.customTableName}
+              otherOpenTables={otherOpenTables}
+              onSaveAsRule={onSaveAsRule}
+              onTitleChange={(title) => updateTabTitle(tab.id, title)}
+              onProfileChange={(resultId, columns) =>
+                updateTabProfile(tab.id, resultId, columns)
+              }
+            />
+          </div>
+        );
+      })}
 
       <CombineCsvModal
         isOpen={combineOpen}

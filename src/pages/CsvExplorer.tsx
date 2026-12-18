@@ -32,13 +32,22 @@ import {
   SqlQueryResultPayload,
 } from "../types";
 
+export interface OpenTabSqlTable {
+  name: string;
+  result_id: string;
+  columns: string[];
+}
+
 interface CsvExplorerProps {
   folderPath: string | null;
   folderCsvs: FolderCsvEntry[];
   launchRequest?: ExplorerSqlLaunchRequest | null;
   initialProfile?: SingleCsvProfilePayload | null;
+  externalTableName?: string;
+  otherOpenTables?: OpenTabSqlTable[];
   onSaveAsRule?: (sql: string) => void;
   onTitleChange?: (title: string) => void;
+  onProfileChange?: (resultId: string, columns: string[]) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -56,8 +65,11 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   folderCsvs,
   launchRequest = null,
   initialProfile = null,
+  externalTableName,
+  otherOpenTables = [],
   onSaveAsRule,
   onTitleChange,
+  onProfileChange,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [excelSheets, setExcelSheets] = useState<string[]>([]);
@@ -105,8 +117,15 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   // Ad-hoc Polars SQL Query state
   const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [tableName, setTableName] = useState<string>(
-    initialProfile ? initialProfile.file_name.replace(/\.csv$/i, "") : ""
+    externalTableName ||
+      (initialProfile ? initialProfile.file_name.replace(/\.csv$/i, "") : "")
   );
+
+  useEffect(() => {
+    if (externalTableName && externalTableName.trim()) {
+      setTableName(externalTableName.trim());
+    }
+  }, [externalTableName]);
   const [sqlText, setSqlText] = useState<string>("SELECT * FROM data LIMIT 100");
   const [sqlRunning, setSqlRunning] = useState<boolean>(false);
   const [sqlError, setSqlError] = useState<string | null>(null);
@@ -199,6 +218,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setSelectedPath(trimmed);
         setPickerExpanded(false);
         onTitleChange?.(res.file_name);
+        onProfileChange?.(res.result_id, res.columns);
         await loadPage(res.result_id, 0, pageLimit, emptyFilter);
         return res;
       } catch (err) {
@@ -208,7 +228,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setInspecting(false);
       }
     },
-    [loadPage, pageLimit, onTitleChange]
+    [loadPage, pageLimit, onTitleChange, onProfileChange]
   );
 
   // Load page 0 automatically when opened with a pre-computed combined CSV profile
@@ -221,12 +241,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     setProfile(initialProfile);
     setPickerExpanded(false);
     setTableName(initialProfile.file_name.replace(/\.csv$/i, ""));
+    onProfileChange?.(initialProfile.result_id, initialProfile.columns);
     loadPage(initialProfile.result_id, 0, pageLimit, {
       col: "",
       val: "",
       nullsOnly: false,
     });
-  }, [initialProfile, loadPage, pageLimit]);
+  }, [initialProfile, loadPage, pageLimit, onProfileChange]);
 
   // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
   const lastLaunchIdRef = useRef<number | null>(null);
@@ -249,6 +270,10 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
           primaryTableName: stem,
           folderPath: folderPath ?? null,
           sql: launchRequest.sql,
+          extraTables: otherOpenTables.map((t) => ({
+            name: t.name,
+            result_id: t.result_id,
+          })),
         });
         if (cancelled) return;
         setSqlResult(res);
@@ -275,7 +300,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [launchRequest, runInspect, folderPath, sqlPageLimit]);
+  }, [launchRequest, runInspect, folderPath, sqlPageLimit, otherOpenTables]);
 
   const handleBrowseAnyCsv = async () => {
     const picked = await open({
@@ -409,6 +434,10 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         primaryTableName: stem,
         folderPath: folderPath ?? null,
         sql: query,
+        extraTables: otherOpenTables.map((t) => ({
+          name: t.name,
+          result_id: t.result_id,
+        })),
       });
       setSqlResult(res);
       setSqlViewMode("table");
@@ -966,8 +995,9 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                         }}
                       />
                       <span>
-                        (or <span className="mono">JOIN</span> other folder
-                        CSVs). <span className="mono">Ctrl+Enter</span> to run.
+                        (or <span className="mono">JOIN</span> other open tabs /
+                        folder CSVs). <span className="mono">Ctrl+Enter</span>{" "}
+                        to run.
                       </span>
                     </div>
                     <div className="row-flex" style={{ gap: 6 }}>
@@ -1048,6 +1078,46 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                     </div>
                   </div>
 
+                  {/* Clickable open-tab table chips for cross-tab SQL JOINs */}
+                  {otherOpenTables.length > 0 && (
+                    <div
+                      className="row-flex"
+                      style={{
+                        flexWrap: "wrap",
+                        gap: 5,
+                        marginBottom: 6,
+                      }}
+                    >
+                      <span className="muted" style={{ fontSize: 11 }}>
+                        Other Open Tabs (click to insert):
+                      </span>
+                      {otherOpenTables.map((t) => (
+                        <button
+                          key={t.result_id + ":" + t.name}
+                          type="button"
+                          className="chip mono"
+                          style={{
+                            cursor: "pointer",
+                            fontSize: 11,
+                            padding: "2px 7px",
+                            color: "#22c55e",
+                            borderColor: "rgba(34, 197, 94, 0.35)",
+                          }}
+                          onClick={() =>
+                            insertIntoSql(
+                              /^[A-Za-z_][A-Za-z0-9_]*$/.test(t.name)
+                                ? t.name
+                                : `"${t.name.replace(/"/g, '""')}"`
+                            )
+                          }
+                          title={`Insert open tab table "${t.name}" (${t.columns.length} columns)`}
+                        >
+                          {t.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Clickable column chips for quick insertion */}
                   <div
                     className="row-flex"
@@ -1098,6 +1168,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                       profile.file_name.replace(/\.csv$/i, "")
                     }
                     primaryColumns={profile.columns}
+                    extraTables={otherOpenTables}
                     folderCsvs={folderCsvs}
                     placeholder="SELECT * FROM data WHERE ... LIMIT 100  (Ctrl+Space for suggestions, Ctrl+Enter to run)"
                   />

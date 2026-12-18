@@ -2470,6 +2470,12 @@ pub(crate) fn auto_quote_spaced_table_names(sql: &str, table_ci_map: &HashMap<St
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraSqlTable {
+    pub name: String,
+    pub result_id: String,
+}
+
 /// Runs an ad-hoc Polars SQL query against the currently loaded CSV in CSV Explorer
 /// (registered as both `data` and its filename stem), plus any other CSVs in the
 /// working folder referenced by stem in the query.
@@ -2479,6 +2485,18 @@ pub fn run_explorer_sql_impl(
     primary_table_name: &str,
     folder_path: Option<&str>,
     sql: &str,
+) -> Result<SqlQueryResultPayload, String> {
+    run_explorer_sql_with_extra_tables_impl(result_id, primary_table_name, folder_path, sql, &[])
+}
+
+/// Same as `run_explorer_sql_impl`, plus registers any additional open CSV Explorer tabs
+/// (including combined CSVs, Excel sheets, or renamed tabs) so users can run cross-tab SQL JOINs.
+pub fn run_explorer_sql_with_extra_tables_impl(
+    result_id: &str,
+    primary_table_name: &str,
+    folder_path: Option<&str>,
+    sql: &str,
+    extra_tables: &[ExtraSqlTable],
 ) -> Result<SqlQueryResultPayload, String> {
     let start = std::time::Instant::now();
     let trimmed_sql = sql.trim().trim_end_matches(';').trim();
@@ -2522,7 +2540,7 @@ pub fn run_explorer_sql_impl(
     registered_tables.push("data".to_string());
     table_ci_map.insert("data".to_string(), "data".to_string());
 
-    // Also register under its filename stem (e.g. equipment_info)
+    // Also register under its filename stem / custom tab name (e.g. equipment_info)
     let stem_clean = primary_table_name.trim().trim_end_matches(".csv").trim();
     if !stem_clean.is_empty() && !table_ci_map.contains_key(&stem_clean.to_ascii_lowercase()) {
         let lf_stem = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
@@ -2533,6 +2551,28 @@ pub fn run_explorer_sql_impl(
         ctx.register(stem_clean, lf_stem);
         registered_tables.push(stem_clean.to_string());
         table_ci_map.insert(stem_clean.to_ascii_lowercase(), stem_clean.to_string());
+    }
+
+    // Register any other open CSV Explorer tabs (combined CSVs, Excel sheets, renamed tabs)
+    for extra in extra_tables {
+        let tbl_clean = extra.name.trim().trim_end_matches(".csv").trim();
+        let tbl_lower = tbl_clean.to_ascii_lowercase();
+        if tbl_clean.is_empty() || table_ci_map.contains_key(&tbl_lower) {
+            continue;
+        }
+        if let Ok(extra_path) = lookup_result_path(&extra.result_id) {
+            if let Ok(extra_lf) = LazyFrame::scan_parquet(&extra_path, ScanArgsParquet::default()) {
+                register_schema_cols(
+                    tbl_clean,
+                    extra_lf.clone(),
+                    &mut table_cols_ci,
+                    &mut global_col_ci,
+                );
+                ctx.register(tbl_clean, extra_lf);
+                registered_tables.push(tbl_clean.to_string());
+                table_ci_map.insert(tbl_lower, tbl_clean.to_string());
+            }
+        }
     }
 
     // Lazily register any other working-folder CSVs mentioned in the SQL query

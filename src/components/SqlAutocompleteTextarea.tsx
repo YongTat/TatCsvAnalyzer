@@ -9,6 +9,7 @@ export interface SqlAutocompleteTextareaProps {
   onRunShortcut?: () => void;
   primaryTableName?: string;
   primaryColumns?: string[];
+  extraTables?: Array<{ name: string; columns: string[] }>;
   folderCsvs: FolderCsvEntry[];
   rows?: number;
   placeholder?: string;
@@ -159,6 +160,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
   onRunShortcut,
   primaryTableName,
   primaryColumns = [],
+  extraTables = [],
   folderCsvs,
   rows = 5,
   placeholder,
@@ -191,6 +193,17 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     return m;
   }, [folderCsvs]);
 
+  const extraTablesByLower = useMemo(() => {
+    const m = new Map<string, { name: string; columns: string[] }>();
+    for (const t of extraTables) {
+      const trimmed = t.name.trim();
+      if (trimmed) {
+        m.set(trimmed.toLowerCase(), { name: trimmed, columns: t.columns });
+      }
+    }
+    return m;
+  }, [extraTables]);
+
   // Lazy-load headers for any CSV table referenced in the SQL (header-only read)
   useEffect(() => {
     const referencedTables = new Set<string>();
@@ -205,6 +218,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     const primaryLow = primaryTableName?.toLowerCase() ?? "";
     for (const stLow of referencedTables) {
       if (stLow === "data" || stLow === primaryLow) continue;
+      if (extraTablesByLower.has(stLow)) continue;
       if (headersByStem[stLow] || loadingStemsRef.current.has(stLow)) continue;
       const entry = csvByStemLower.get(stLow);
       if (!entry) continue;
@@ -218,7 +232,15 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
           loadingStemsRef.current.delete(stLow);
         });
     }
-  }, [aliases, ctx.mode, ctx.qualifier, csvByStemLower, headersByStem, primaryTableName]);
+  }, [
+    aliases,
+    ctx.mode,
+    ctx.qualifier,
+    csvByStemLower,
+    extraTablesByLower,
+    headersByStem,
+    primaryTableName,
+  ]);
 
   const suggestions: SuggestionItem[] = useMemo(() => {
     const q = ctx.prefix.toLowerCase();
@@ -247,6 +269,16 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
           meta: primaryTableName,
         });
       }
+      for (const t of extraTables) {
+        const trimmed = t.name.trim();
+        if (!trimmed) continue;
+        pushUnique({
+          label: trimmed,
+          insertText: quoteSqlIdent(trimmed),
+          kind: "TABLE",
+          meta: "open tab",
+        });
+      }
       for (const f of folderCsvs) {
         pushUnique({
           label: f.stem,
@@ -263,7 +295,9 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       const cols =
         resolved === "data" || (primaryLow && resolved === primaryLow)
           ? primaryColumns
-          : headersByStem[resolved] ?? [];
+          : extraTablesByLower.get(resolved)?.columns ??
+            headersByStem[resolved] ??
+            [];
       for (const c of cols) {
         pushUnique({
           label: c,
@@ -286,7 +320,9 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       for (const tbl of new Set(aliases.values())) {
         const tl = tbl.toLowerCase();
         if (tl === "data" || tl === primaryLow) continue;
-        for (const c of headersByStem[tl] ?? []) {
+        const cols =
+          extraTablesByLower.get(tl)?.columns ?? headersByStem[tl] ?? [];
+        for (const c of cols) {
           pushUnique({
             label: c,
             insertText: quoteSqlIdent(c),
@@ -327,7 +363,16 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     });
 
     return filtered.slice(0, 30);
-  }, [ctx, primaryTableName, primaryColumns, folderCsvs, aliases, headersByStem]);
+  }, [
+    ctx,
+    primaryTableName,
+    primaryColumns,
+    extraTables,
+    extraTablesByLower,
+    folderCsvs,
+    aliases,
+    headersByStem,
+  ]);
 
   const shouldShow =
     open &&

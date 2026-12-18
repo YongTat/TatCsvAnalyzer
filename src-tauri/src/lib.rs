@@ -14,10 +14,10 @@ use engine::{
     execute_join_pipeline_with_folder_impl, export_result_impl, get_filtered_result_page_impl,
     get_result_chart_data_impl, get_result_multi_pivot_data_impl, get_result_page_impl,
     get_result_pivot_data_impl, inspect_excel_sheet_impl, inspect_single_csv_impl,
-    list_excel_sheets_impl, run_explorer_sql_impl, ChartSeriesPayload, ConcatCsvResultPayload,
-    CsvDiffPayload, DuplicateCheckPayload, FolderDiffPayload, MultiPivotPayload,
-    PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage, SingleCsvProfilePayload,
-    SqlQueryResultPayload,
+    list_excel_sheets_impl, run_explorer_sql_with_extra_tables_impl, ChartSeriesPayload,
+    ConcatCsvResultPayload, CsvDiffPayload, DuplicateCheckPayload, ExtraSqlTable,
+    FolderDiffPayload, MultiPivotPayload, PipelineRunSummary, PivotDataPayload, PivotQueryRequest,
+    PreviewPage, SingleCsvProfilePayload, SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -363,9 +363,17 @@ async fn run_explorer_sql(
     primary_table_name: String,
     folder_path: Option<String>,
     sql: String,
+    extra_tables: Option<Vec<ExtraSqlTable>>,
 ) -> Result<SqlQueryResultPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_explorer_sql_impl(&result_id, &primary_table_name, folder_path.as_deref(), &sql)
+        let extras = extra_tables.unwrap_or_default();
+        run_explorer_sql_with_extra_tables_impl(
+            &result_id,
+            &primary_table_name,
+            folder_path.as_deref(),
+            &sql,
+            &extras,
+        )
     })
     .await
     .map_err(|e| format!("Worker task failed: {}", e))?
