@@ -653,222 +653,264 @@ export const FileSetPromptModal: React.FC<FileSetPromptModalProps> = ({
           </div>
         )}
 
-        {activeSetSpec && (() => {
-          const allActiveSlots = Object.entries(activeSetSpec.slots);
-          const unmatchedSlots = allActiveSlots.filter(([slotName]) => {
-            const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
-            return p.length === 0;
-          });
-          const matchedSlots = allActiveSlots.filter(([slotName]) => {
-            const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
-            return p.length > 0;
-          });
+        {activeSetSpec &&
+          (() => {
+            const hasFolder = folderPath.trim().length > 0;
+            const allActiveSlots = Object.entries(activeSetSpec.slots);
+            const matchedSlots = allActiveSlots.filter(([slotName]) => {
+              const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
+              return p.length > 0;
+            });
 
-          return (
-            <div style={{ marginBottom: 16 }}>
-              {/* 1. Needs Manual Selection (Not Found) */}
-              {unmatchedSlots.length > 0 ? (
+            if (!hasFolder && matchedSlots.length === 0) {
+              return (
                 <div
-                  className="report-card"
+                  className="muted"
                   style={{
-                    marginBottom: 10,
-                    borderColor: "rgba(245, 158, 11, 0.45)",
+                    fontSize: 12,
+                    marginBottom: 16,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "var(--surface-alt)",
+                    border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setShowUnmatchedSlots((prev) => !prev)}
-                    style={{
-                      width: "100%",
-                      background: "transparent",
-                      border: "none",
-                      color: "var(--text)",
-                      padding: 0,
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <span className="row-flex" style={{ gap: 8 }}>
-                      <span className="badge badge-warn">
-                        Needs Manual Selection ({unmatchedSlots.length})
-                      </span>
-                      <span className="muted" style={{ fontSize: 12 }}>
-                        CSVs not auto-matched in folder
-                      </span>
-                    </span>
-                    {showUnmatchedSlots ? (
-                      <ChevronUp size={15} />
-                    ) : (
-                      <ChevronDown size={15} />
-                    )}
-                  </button>
-
-                  {showUnmatchedSlots && (
-                    <div style={{ marginTop: 10 }}>
-                      {unmatchedSlots.map(([slotName, slotSpec]) =>
-                        renderSlotRow(
-                          activeSetName,
-                          slotName,
-                          slotSpec.required_columns,
-                          false
-                        )
-                      )}
-                    </div>
-                  )}
+                  Select a <strong>Working Folder</strong> above to auto-match
+                  the {allActiveSlots.length} slot(s) in{" "}
+                  <strong>{activeSetName}</strong>, or click{" "}
+                  <strong>Skip to CSV Explorer</strong> below.
                 </div>
-              ) : (
-                allActiveSlots.length > 0 && (
+              );
+            }
+
+            const unmatchedSlots = allActiveSlots.filter(([slotName]) => {
+              const p = (slotFiles[`${activeSetName}.${slotName}`] ?? "").trim();
+              return p.length === 0;
+            });
+
+            return (
+              <div style={{ marginBottom: 16 }}>
+                {/* 1. Needs Manual Selection (Not Found) */}
+                {unmatchedSlots.length > 0 ? (
                   <div
-                    className="alert alert-ok"
+                    className="report-card"
                     style={{
                       marginBottom: 10,
-                      padding: "8px 12px",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
+                      borderColor: "rgba(245, 158, 11, 0.45)",
                     }}
                   >
-                    <CheckCircle2 size={15} />
-                    All {matchedSlots.length} slots in{" "}
-                    <strong>{activeSetName}</strong> are matched!
-                  </div>
-                )
-              )}
-
-              {/* 2. Matched / Assigned CSVs (collapsed by default so user can expand to verify paths) */}
-              {matchedSlots.length > 0 && (
-                <div
-                  className="report-card"
-                  style={{
-                    marginBottom: 0,
-                    borderColor: "rgba(34, 197, 94, 0.35)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setShowMatchedSlots((prev) => !prev)}
-                    style={{
-                      width: "100%",
-                      background: "transparent",
-                      border: "none",
-                      color: "var(--text)",
-                      padding: 0,
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <span className="row-flex" style={{ gap: 8 }}>
-                      <span className="badge badge-ok">
-                        Matched / Assigned CSVs ({matchedSlots.length})
-                      </span>
-                      <span className="muted" style={{ fontSize: 12 }}>
-                        Click to verify or change file paths
-                      </span>
-                    </span>
-                    {showMatchedSlots ? (
-                      <ChevronUp size={15} />
-                    ) : (
-                      <ChevronDown size={15} />
-                    )}
-                  </button>
-
-                  {showMatchedSlots && (
-                    <div
+                    <button
+                      type="button"
+                      onClick={() => setShowUnmatchedSlots((prev) => !prev)}
                       style={{
-                        marginTop: 10,
-                        maxHeight: 280,
-                        overflowY: "auto",
-                      }}
-                    >
-                      {matchedSlots.map(([slotName, slotSpec]) =>
-                        renderSlotRow(
-                          activeSetName,
-                          slotName,
-                          slotSpec.required_columns,
-                          false
-                        )
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {otherSetNames.length > 0 && fileSetsConfig && (
-          <div style={{ marginBottom: 16 }}>
-            <div
-              className="row-flex"
-              style={{
-                justifyContent: "space-between",
-                marginBottom: selectedAdditionalSets.length > 0 ? 8 : 0,
-              }}
-            >
-              <label className="field-label" style={{ marginBottom: 0 }}>
-                Additional File Sets (optional — select to include)
-              </label>
-              <div className="row-flex" style={{ gap: 6 }}>
-                {otherSetNames.map((fsName) => {
-                  const isIncluded = selectedAdditionalSets.includes(fsName);
-                  return (
-                    <label
-                      key={fsName}
-                      className="chip"
-                      style={{
+                        width: "100%",
+                        background: "transparent",
+                        border: "none",
+                        color: "var(--text)",
+                        padding: 0,
                         cursor: "pointer",
-                        display: "inline-flex",
+                        display: "flex",
                         alignItems: "center",
-                        gap: 5,
-                        border: isIncluded
-                          ? "1px solid var(--accent)"
-                          : "1px solid var(--border)",
-                        background: isIncluded
-                          ? "rgba(56, 189, 248, 0.16)"
-                          : undefined,
+                        justifyContent: "space-between",
                       }}
                     >
-                      <input
-                        type="checkbox"
-                        checked={isIncluded}
-                        onChange={() =>
-                          setSelectedAdditionalSets((prev) =>
-                            prev.includes(fsName)
-                              ? prev.filter((n) => n !== fsName)
-                              : [...prev, fsName]
-                          )
-                        }
-                      />
-                      {fsName}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
+                      <span className="row-flex" style={{ gap: 8 }}>
+                        <span className="badge badge-warn">
+                          Needs Manual Selection ({unmatchedSlots.length})
+                        </span>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          CSVs not auto-matched in folder
+                        </span>
+                      </span>
+                      {showUnmatchedSlots ? (
+                        <ChevronUp size={15} />
+                      ) : (
+                        <ChevronDown size={15} />
+                      )}
+                    </button>
 
-            {selectedAdditionalSets
-              .filter((fsName) => otherSetNames.includes(fsName))
-              .map((fsName) =>
-                Object.entries(fileSetsConfig.file_sets[fsName].slots).map(
-                  ([slotName, slotSpec]) =>
-                    renderSlotRow(
-                      fsName,
-                      slotName,
-                      slotSpec.required_columns,
-                      true
-                    )
-                )
-              )}
-          </div>
-        )}
+                    {showUnmatchedSlots && (
+                      <div
+                        style={{
+                          marginTop: 10,
+                          maxHeight: 280,
+                          overflowY: "auto",
+                        }}
+                      >
+                        {unmatchedSlots.map(([slotName, slotSpec]) =>
+                          renderSlotRow(
+                            activeSetName,
+                            slotName,
+                            slotSpec.required_columns,
+                            false
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  allActiveSlots.length > 0 && (
+                    <div
+                      className="alert alert-ok"
+                      style={{
+                        marginBottom: 10,
+                        padding: "8px 12px",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <CheckCircle2 size={15} />
+                      All {matchedSlots.length} slots in{" "}
+                      <strong>{activeSetName}</strong> are matched!
+                    </div>
+                  )
+                )}
+
+                {/* 2. Matched / Assigned CSVs (collapsed by default so user can expand to verify paths) */}
+                {matchedSlots.length > 0 && (
+                  <div
+                    className="report-card"
+                    style={{
+                      marginBottom: 0,
+                      borderColor: "rgba(34, 197, 94, 0.35)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setShowMatchedSlots((prev) => !prev)}
+                      style={{
+                        width: "100%",
+                        background: "transparent",
+                        border: "none",
+                        color: "var(--text)",
+                        padding: 0,
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <span className="row-flex" style={{ gap: 8 }}>
+                        <span className="badge badge-ok">
+                          Matched / Assigned CSVs ({matchedSlots.length})
+                        </span>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          Click to verify or change file paths
+                        </span>
+                      </span>
+                      {showMatchedSlots ? (
+                        <ChevronUp size={15} />
+                      ) : (
+                        <ChevronDown size={15} />
+                      )}
+                    </button>
+
+                    {showMatchedSlots && (
+                      <div
+                        style={{
+                          marginTop: 10,
+                          maxHeight: 280,
+                          overflowY: "auto",
+                        }}
+                      >
+                        {matchedSlots.map(([slotName, slotSpec]) =>
+                          renderSlotRow(
+                            activeSetName,
+                            slotName,
+                            slotSpec.required_columns,
+                            false
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+        {otherSetNames.length > 0 &&
+          fileSetsConfig &&
+          folderPath.trim().length > 0 && (
+            <div style={{ marginBottom: 16 }}>
+              <div
+                className="row-flex"
+                style={{
+                  justifyContent: "space-between",
+                  marginBottom: selectedAdditionalSets.length > 0 ? 8 : 0,
+                }}
+              >
+                <label className="field-label" style={{ marginBottom: 0 }}>
+                  Additional File Sets (optional — select to include)
+                </label>
+                <div className="row-flex" style={{ gap: 6 }}>
+                  {otherSetNames.map((fsName) => {
+                    const isIncluded = selectedAdditionalSets.includes(fsName);
+                    return (
+                      <label
+                        key={fsName}
+                        className="chip"
+                        style={{
+                          cursor: "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          border: isIncluded
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border)",
+                          background: isIncluded
+                            ? "rgba(56, 189, 248, 0.16)"
+                            : undefined,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isIncluded}
+                          onChange={() =>
+                            setSelectedAdditionalSets((prev) =>
+                              prev.includes(fsName)
+                                ? prev.filter((n) => n !== fsName)
+                                : [...prev, fsName]
+                            )
+                          }
+                        />
+                        {fsName}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {selectedAdditionalSets
+                .filter((fsName) => otherSetNames.includes(fsName))
+                .map((fsName) =>
+                  Object.entries(fileSetsConfig.file_sets[fsName].slots).map(
+                    ([slotName, slotSpec]) =>
+                      renderSlotRow(
+                        fsName,
+                        slotName,
+                        slotSpec.required_columns,
+                        true
+                      )
+                  )
+                )}
+            </div>
+          )}
 
         <div
           className="row-flex"
-          style={{ justifyContent: "space-between", alignItems: "center" }}
+          style={{
+            justifyContent: "space-between",
+            alignItems: "center",
+            position: "sticky",
+            bottom: -22,
+            background: "var(--surface)",
+            paddingTop: 12,
+            paddingBottom: 4,
+            marginTop: 4,
+            borderTop: "1px solid var(--border-subtle)",
+          }}
         >
           <div>
             {onSkipToExplorer && (

@@ -356,73 +356,126 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
   return (
     <div className="stack">
       <div className="card" style={{ marginBottom: 0 }}>
-        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+        <div className="card-header" style={{ marginBottom: 12 }}>
           <div>
             <h2 className="card-title">
-              <GitCompare size={17} color="#38bdf8" />
+              <GitCompare size={18} color="#38bdf8" />
               Compare CSVs &amp; Folders (Diff)
             </h2>
-            <div className="muted" style={{ fontSize: 12 }}>
-              {compareMode === "folders"
-                ? "Compare all CSV files across two folders by filename, then drill down into any changed file."
-                : "Highlight added, removed, and cell-level modified values between a baseline CSV (File A) and target CSV (File B)."}
-            </div>
           </div>
-          <div className="row-flex" style={{ gap: 8, flexWrap: "wrap" }}>
-            <div className="row-flex" style={{ gap: 4 }}>
-              <button
-                type="button"
-                className={`btn btn-sm ${compareMode === "files" ? "btn-primary" : ""}`}
-                onClick={() => setCompareMode("files")}
-              >
-                <FileSpreadsheet size={13} /> 2 Files
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${compareMode === "folders" ? "btn-primary" : ""}`}
-                onClick={() => setCompareMode("folders")}
-              >
-                <FolderOpen size={13} /> 2 Folders
-              </button>
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={handleSwap}
-              disabled={
-                compareMode === "folders"
-                  ? !leftFolder && !rightFolder
-                  : !leftPath && !rightPath
-              }
-              title="Swap A and B"
+        </div>
+
+        {/* Prominent 2-Column Mode Selector: Compare 2 CSV Files vs Compare 2 Folders */}
+        <div
+          className="grid-2"
+          role="tablist"
+          aria-label="Comparison mode"
+          style={{ gap: 10, marginBottom: 16 }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compareMode === "files"}
+            onClick={() => setCompareMode("files")}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              textAlign: "left",
+              padding: "12px 16px",
+              borderRadius: 10,
+              cursor: "pointer",
+              border:
+                compareMode === "files"
+                  ? "2px solid var(--accent)"
+                  : "1px solid var(--border)",
+              background:
+                compareMode === "files"
+                  ? "rgba(56, 189, 248, 0.14)"
+                  : "var(--surface-alt)",
+              color: "var(--text)",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <div
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 8,
+                display: "grid",
+                placeItems: "center",
+                flexShrink: 0,
+                background:
+                  compareMode === "files"
+                    ? "rgba(56, 189, 248, 0.22)"
+                    : "rgba(148, 163, 184, 0.12)",
+                color: compareMode === "files" ? "#38bdf8" : "var(--text-muted)",
+              }}
             >
-              <ArrowLeftRight size={13} />
-              Swap A ↔ B
-            </button>
-            {compareMode === "folders" ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleCompareFolders}
-                disabled={
-                  folderRunning || !leftFolder.trim() || !rightFolder.trim()
-                }
-              >
-                <Play size={14} />
-                {folderRunning ? "Comparing Folders…" : "Compare Folders"}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleCompare}
-                disabled={running || !leftPath.trim() || !rightPath.trim()}
-              >
-                <Play size={14} />
-                {running ? "Comparing…" : "Compare CSVs"}
-              </button>
-            )}
-          </div>
+              <FileSpreadsheet size={19} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                Compare 2 CSV Files
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                Cell-level diff highlighting for modified, added, and removed rows
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={compareMode === "folders"}
+            onClick={() => setCompareMode("folders")}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              textAlign: "left",
+              padding: "12px 16px",
+              borderRadius: 10,
+              cursor: "pointer",
+              border:
+                compareMode === "folders"
+                  ? "2px solid var(--accent)"
+                  : "1px solid var(--border)",
+              background:
+                compareMode === "folders"
+                  ? "rgba(56, 189, 248, 0.14)"
+                  : "var(--surface-alt)",
+              color: "var(--text)",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <div
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 8,
+                display: "grid",
+                placeItems: "center",
+                flexShrink: 0,
+                background:
+                  compareMode === "folders"
+                    ? "rgba(56, 189, 248, 0.22)"
+                    : "rgba(148, 163, 184, 0.12)",
+                color:
+                  compareMode === "folders" ? "#38bdf8" : "var(--text-muted)",
+              }}
+            >
+              <FolderOpen size={19} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                Compare 2 Folders
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                Scan all CSVs across two folders and drill into any changed file
+              </div>
+            </div>
+          </button>
         </div>
 
         {compareMode === "folders" ? (
@@ -685,6 +738,83 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
         )}
           </>
         )}
+
+        {/* Prominent Primary Action Bar right below the inputs */}
+        <div
+          className="row-flex"
+          style={{
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            marginTop: 14,
+            paddingTop: 14,
+            borderTop: "1px solid var(--border-subtle)",
+          }}
+        >
+          <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "8px 14px", fontSize: 13 }}
+              onClick={handleSwap}
+              disabled={
+                compareMode === "folders"
+                  ? !leftFolder && !rightFolder
+                  : !leftPath && !rightPath
+              }
+              title="Swap Baseline (A) and Target (B)"
+            >
+              <ArrowLeftRight size={15} />
+              Swap A ↔ B
+            </button>
+            <span className="muted" style={{ fontSize: 12 }}>
+              {compareMode === "folders"
+                ? !leftFolder.trim() || !rightFolder.trim()
+                  ? "Select both Folder A and Folder B to run folder comparison."
+                  : "Ready to scan and compare all CSV files in both folders."
+                : !leftPath.trim() || !rightPath.trim()
+                  ? "Select both File A and File B to compare."
+                  : keyColumns.length > 0
+                    ? `Key-based diff on: ${keyColumns.join(", ")}`
+                    : "Row-by-row diff (optional: pick Match Key Columns above for order-independent matching)."}
+            </span>
+          </div>
+
+          {compareMode === "folders" ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{
+                padding: "10px 22px",
+                fontSize: 14,
+                fontWeight: 700,
+              }}
+              onClick={handleCompareFolders}
+              disabled={
+                folderRunning || !leftFolder.trim() || !rightFolder.trim()
+              }
+            >
+              <Play size={16} />
+              {folderRunning ? "Comparing Folders…" : "Compare Folders"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{
+                padding: "10px 22px",
+                fontSize: 14,
+                fontWeight: 700,
+              }}
+              onClick={handleCompare}
+              disabled={running || !leftPath.trim() || !rightPath.trim()}
+            >
+              <Play size={16} />
+              {running ? "Comparing…" : "Compare CSVs"}
+            </button>
+          )}
+        </div>
       </div>
 
       {error && <div className="alert alert-err">{error}</div>}
@@ -930,9 +1060,28 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
       {/* 2-File Diff Results */}
       {compareMode === "files" && diff && (
         <div className="card" style={{ marginBottom: 0 }}>
-          {/* KPI Summary */}
+          {/* KPI Summary (clickable to filter) */}
           <div className="kpi-grid" style={{ marginBottom: 12 }}>
-            <div className="kpi">
+            <div
+              className="kpi"
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setStatusFilter((prev) =>
+                  prev === "modified" ? "all" : "modified"
+                )
+              }
+              title="Click to filter Modified rows"
+              style={{
+                cursor: "pointer",
+                borderColor:
+                  statusFilter === "modified" ? "#fbbf24" : undefined,
+                background:
+                  statusFilter === "modified"
+                    ? "rgba(251, 191, 36, 0.1)"
+                    : undefined,
+              }}
+            >
               <div className="kpi-label">Modified Rows</div>
               <div
                 className="kpi-val"
@@ -943,7 +1092,23 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                 {diff.modified_count.toLocaleString()}
               </div>
             </div>
-            <div className="kpi">
+            <div
+              className="kpi"
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setStatusFilter((prev) => (prev === "added" ? "all" : "added"))
+              }
+              title="Click to filter Added rows"
+              style={{
+                cursor: "pointer",
+                borderColor: statusFilter === "added" ? "#4ade80" : undefined,
+                background:
+                  statusFilter === "added"
+                    ? "rgba(74, 222, 128, 0.1)"
+                    : undefined,
+              }}
+            >
               <div className="kpi-label">Added in B (+)</div>
               <div
                 className="kpi-val"
@@ -954,7 +1119,25 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                 +{diff.added_count.toLocaleString()}
               </div>
             </div>
-            <div className="kpi">
+            <div
+              className="kpi"
+              role="button"
+              tabIndex={0}
+              onClick={() =>
+                setStatusFilter((prev) =>
+                  prev === "removed" ? "all" : "removed"
+                )
+              }
+              title="Click to filter Removed rows"
+              style={{
+                cursor: "pointer",
+                borderColor: statusFilter === "removed" ? "#fb7185" : undefined,
+                background:
+                  statusFilter === "removed"
+                    ? "rgba(251, 113, 133, 0.1)"
+                    : undefined,
+              }}
+            >
               <div className="kpi-label">Removed from A (−)</div>
               <div
                 className="kpi-val"
@@ -1031,12 +1214,12 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                 className="row-flex"
                 style={{
                   justifyContent: "space-between",
-                  marginBottom: 10,
+                  marginBottom: 12,
                   flexWrap: "wrap",
-                  gap: 8,
+                  gap: 10,
                 }}
               >
-                <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                <div className="row-flex" style={{ gap: 8, flexWrap: "wrap" }}>
                   {(
                     [
                       ["all", `All Diffs (${diff.total_diff_rows})`],
@@ -1048,18 +1231,19 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                     <button
                       key={val}
                       type="button"
-                      className={`btn btn-sm ${statusFilter === val ? "btn-primary" : ""}`}
+                      className={`btn ${statusFilter === val ? "btn-primary" : ""}`}
+                      style={{ padding: "6px 12px", fontSize: 12.5 }}
                       onClick={() => setStatusFilter(val)}
                     >
                       {label}
                     </button>
                   ))}
 
-                  <div className="row-flex" style={{ gap: 4, marginLeft: 4 }}>
-                    <Search size={13} className="muted" />
+                  <div className="row-flex" style={{ gap: 5, marginLeft: 4 }}>
+                    <Search size={14} className="muted" />
                     <input
                       className="input"
-                      style={{ width: 180, height: 28, fontSize: 12 }}
+                      style={{ width: 200, height: 32, fontSize: 12.5 }}
                       value={rowSearch}
                       onChange={(e) => setRowSearch(e.target.value)}
                       placeholder="Search diff rows..."
@@ -1068,7 +1252,7 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
 
                   <label
                     className="row-flex muted"
-                    style={{ fontSize: 12, gap: 5, cursor: "pointer" }}
+                    style={{ fontSize: 12.5, gap: 6, cursor: "pointer" }}
                   >
                     <input
                       type="checkbox"
@@ -1079,7 +1263,7 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                   </label>
                 </div>
 
-                <div className="row-flex" style={{ gap: 6 }}>
+                <div className="row-flex" style={{ gap: 8 }}>
                   {copiedHint && (
                     <span
                       className="chip mono"
@@ -1090,17 +1274,19 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
                   )}
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn"
+                    style={{ padding: "6px 12px", fontSize: 12.5 }}
                     onClick={() => handleExportDiff("csv")}
                   >
-                    <Download size={13} /> Export Diff CSV
+                    <Download size={14} /> Export Diff CSV
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn"
+                    style={{ padding: "6px 12px", fontSize: 12.5 }}
                     onClick={() => handleExportDiff("xlsx")}
                   >
-                    <Download size={13} /> Export Diff Excel
+                    <Download size={14} /> Export Diff Excel
                   </button>
                 </div>
               </div>
