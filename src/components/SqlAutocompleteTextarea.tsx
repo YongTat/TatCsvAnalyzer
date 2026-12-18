@@ -382,9 +382,20 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       ctx.mode === "table" ||
       ctx.prefix.length >= 1);
 
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const usingKeyboardRef = useRef<boolean>(false);
+
   useEffect(() => {
     setHighlightIdx(0);
   }, [ctx.prefix, ctx.mode, ctx.qualifier, suggestions.length]);
+
+  useEffect(() => {
+    if (!shouldShow) return;
+    const activeEl = itemRefs.current[highlightIdx];
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [highlightIdx, shouldShow]);
 
   const applySuggestion = (item: SuggestionItem) => {
     const el = internalRef.current;
@@ -423,22 +434,34 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     if (shouldShow) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightIdx((prev) => Math.min(prev + 1, suggestions.length - 1));
+        e.stopPropagation();
+        usingKeyboardRef.current = true;
+        setHighlightIdx((prev) =>
+          suggestions.length === 0 ? 0 : (prev + 1) % suggestions.length
+        );
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx((prev) => Math.max(prev - 1, 0));
+        e.stopPropagation();
+        usingKeyboardRef.current = true;
+        setHighlightIdx((prev) =>
+          suggestions.length === 0
+            ? 0
+            : (prev - 1 + suggestions.length) % suggestions.length
+        );
         return;
       }
       if (e.key === "Tab" || e.key === "Enter") {
         e.preventDefault();
+        e.stopPropagation();
         const picked = suggestions[highlightIdx];
         if (picked) applySuggestion(picked);
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         setManualOpen(false);
         return;
@@ -458,6 +481,7 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
       <textarea
         ref={setRefs}
         className="textarea mono"
+        spellCheck={false}
         rows={rows}
         value={value}
         onChange={(e) => {
@@ -499,13 +523,16 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
 
       {shouldShow && (
         <div
+          onMouseMove={() => {
+            usingKeyboardRef.current = false;
+          }}
           style={{
             position: "absolute",
             left: 0,
             top: "calc(100% + 4px)",
             minWidth: 320,
             maxWidth: 460,
-            maxHeight: 220,
+            maxHeight: 240,
             overflowY: "auto",
             zIndex: 1500,
             background: "#0f172a",
@@ -517,18 +544,21 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
           <div
             className="row-flex muted"
             style={{
+              position: "sticky",
+              top: 0,
+              zIndex: 1,
               justifyContent: "space-between",
               padding: "4px 10px",
               fontSize: 10,
               borderBottom: "1px solid var(--border)",
-              background: "rgba(30, 41, 59, 0.75)",
+              background: "#162033",
             }}
           >
             <span>
               {ctx.mode === "qualified"
                 ? `Columns for ${ctx.qualifier}`
                 : ctx.mode === "table"
-                  ? "Tables in Working Folder"
+                  ? "Tables (Open Tabs & Working Folder)"
                   : "SQL Suggestions"}
             </span>
             <span>↑↓ · Tab/Enter to accept · Esc</span>
@@ -539,12 +569,19 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
             return (
               <button
                 key={`${item.kind}-${item.label}-${idx}`}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
                 type="button"
                 onMouseDown={(e) => {
                   e.preventDefault();
                   applySuggestion(item);
                 }}
-                onMouseEnter={() => setHighlightIdx(idx)}
+                onMouseEnter={() => {
+                  if (!usingKeyboardRef.current) {
+                    setHighlightIdx(idx);
+                  }
+                }}
                 style={{
                   width: "100%",
                   display: "flex",
@@ -553,9 +590,12 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
                   gap: 10,
                   padding: "6px 10px",
                   border: "none",
+                  borderLeft: active
+                    ? "3px solid var(--accent)"
+                    : "3px solid transparent",
                   borderBottom: "1px solid rgba(51, 65, 85, 0.3)",
                   background: active
-                    ? "rgba(56, 189, 248, 0.18)"
+                    ? "rgba(56, 189, 248, 0.24)"
                     : "transparent",
                   color: "var(--text)",
                   fontFamily: "var(--font-mono)",

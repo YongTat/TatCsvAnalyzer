@@ -39,6 +39,8 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const usingKeyboardRef = useRef<boolean>(false);
 
   const selectedOption = useMemo(
     () => options.find((o) => o.value === value) ?? null,
@@ -58,6 +60,14 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   useEffect(() => {
     setHighlightIdx(0);
   }, [query, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const activeEl = optionRefs.current[highlightIdx];
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [highlightIdx, open]);
 
   const computePosition = () => {
     const btn = triggerRef.current;
@@ -113,12 +123,18 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
       setOpen(false);
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
+      usingKeyboardRef.current = true;
       setHighlightIdx((prev) =>
-        filtered.length === 0 ? 0 : Math.min(prev + 1, filtered.length - 1)
+        filtered.length === 0 ? 0 : (prev + 1) % filtered.length
       );
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setHighlightIdx((prev) => Math.max(prev - 1, 0));
+      usingKeyboardRef.current = true;
+      setHighlightIdx((prev) =>
+        filtered.length === 0
+          ? 0
+          : (prev - 1 + filtered.length) % filtered.length
+      );
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (filtered[highlightIdx]) {
@@ -248,7 +264,12 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
           </div>
 
           {/* Options list */}
-          <div style={{ maxHeight: 250, overflowY: "auto" }}>
+          <div
+            onMouseMove={() => {
+              usingKeyboardRef.current = false;
+            }}
+            style={{ maxHeight: 250, overflowY: "auto" }}
+          >
             {filtered.length === 0 ? (
               <div
                 className="muted"
@@ -263,8 +284,15 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
                 return (
                   <button
                     key={opt.value}
+                    ref={(el) => {
+                      optionRefs.current[idx] = el;
+                    }}
                     type="button"
-                    onMouseEnter={() => setHighlightIdx(idx)}
+                    onMouseEnter={() => {
+                      if (!usingKeyboardRef.current) {
+                        setHighlightIdx(idx);
+                      }
+                    }}
                     onClick={() => selectOption(opt)}
                     style={{
                       width: "100%",
@@ -274,9 +302,12 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
                       gap: 8,
                       padding: "7px 10px",
                       border: "none",
+                      borderLeft: isHighlighted
+                        ? "3px solid var(--accent)"
+                        : "3px solid transparent",
                       borderBottom: "1px solid rgba(51, 65, 85, 0.35)",
                       background: isHighlighted
-                        ? "rgba(56, 189, 248, 0.16)"
+                        ? "rgba(56, 189, 248, 0.22)"
                         : isSelected
                           ? "rgba(56, 189, 248, 0.08)"
                           : "transparent",

@@ -1314,6 +1314,87 @@ fn test_import_config_bundle_and_rules() {
         tat_csv_analyser_lib::config::load_workspace_config_from_dir(cfg_dir.to_str()).unwrap();
     assert!(reloaded.file_sets.file_sets.contains_key("AlphaSet"));
     assert_eq!(reloaded.join_rules.len(), 2);
+
+    // 3. Re-importing the exact same bundle skips identical rules without duplicating or overwriting
+    let summary_dup = tat_csv_analyser_lib::sql_converter::import_config_json_impl(
+        cfg_dir.to_str(),
+        bundle_path.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary_dup.rules_imported, 0);
+    assert_eq!(summary_dup.rules_skipped_identical, 1);
+    assert_eq!(summary_dup.rules_renamed_conflict, 0);
+
+    // 4. Importing a conflicting rule + extra file set slot preserves local copies untouched
+    let conflict_path = tmp.path().join("conflict_bundle.json");
+    let conflict_json = r#"{
+  "version": 2,
+  "file_sets": {
+    "AlphaSet": {
+      "description": "Different description that should not overwrite",
+      "slots": {
+        "orders": { "required_columns": ["different_col"] },
+        "shipments": { "required_columns": ["shipment_id"] }
+      }
+    }
+  },
+  "join_rules": [
+    {
+      "name": "check_orders_items",
+      "group": "Order Checks",
+      "description": "Modified incoming version",
+      "left": { "file_set": "AlphaSet", "slot": "orders", "alias": "o" },
+      "right": { "file_set": "AlphaSet", "slot": "items", "alias": "i" },
+      "keys": [{ "left": "order_id", "right": "order_id", "trim": true, "case_insensitive": true }],
+      "join_type": "inner",
+      "select_columns": { "left": [], "right": [] },
+      "precheck": {
+        "check_missing_columns": true,
+        "flag_unmatched_left_keys": true,
+        "flag_duplicate_right_keys": true,
+        "sample_limit": 25
+      },
+      "save_as": null
+    }
+  ]
+}"#;
+    fs::write(&conflict_path, conflict_json).unwrap();
+
+    let summary_conflict = tat_csv_analyser_lib::sql_converter::import_config_json_impl(
+        cfg_dir.to_str(),
+        conflict_path.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary_conflict.file_sets_imported, 0);
+    assert_eq!(summary_conflict.file_sets_merged, 1);
+    assert_eq!(summary_conflict.rules_imported, 0);
+    assert_eq!(summary_conflict.rules_renamed_conflict, 1);
+    assert_eq!(
+        summary_conflict.renamed_rule_names,
+        vec!["check_orders_items_imported"]
+    );
+
+    let final_cfg =
+        tat_csv_analyser_lib::config::load_workspace_config_from_dir(cfg_dir.to_str()).unwrap();
+    let alpha = final_cfg.file_sets.file_sets.get("AlphaSet").unwrap();
+    // Existing 'orders' slot was NOT overwritten, while new 'shipments' slot was merged in
+    assert_eq!(alpha.slots.get("orders").unwrap().required_columns, vec!["order_id"]);
+    assert!(alpha.slots.contains_key("shipments"));
+    assert!(alpha.slots.contains_key("items"));
+    // Existing local rule was NOT overwritten, and incoming conflict was kept as _imported
+    assert_eq!(final_cfg.join_rules.len(), 3);
+    let local_rule = final_cfg
+        .join_rules
+        .iter()
+        .find(|r| r.name == "check_orders_items")
+        .unwrap();
+    assert_eq!(local_rule.join_type, "left");
+    let imported_rule = final_cfg
+        .join_rules
+        .iter()
+        .find(|r| r.name == "check_orders_items_imported")
+        .unwrap();
+    assert_eq!(imported_rule.join_type, "inner");
 }
 
 #[test]

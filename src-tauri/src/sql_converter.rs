@@ -1095,11 +1095,21 @@ pub fn export_rules_impl(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportConfigSummary {
     pub file_sets_imported: usize,
+    pub file_sets_merged: usize,
     pub rules_imported: usize,
+    pub rules_skipped_identical: usize,
+    pub rules_renamed_conflict: usize,
+    pub renamed_rule_names: Vec<String>,
 }
 
-/// Imports File Sets and/or Join Rules from a user-selected JSON file and merges them
-/// into `config/file_sets.json` and `config/join_rules.json` (upserting by name).
+/// Imports File Sets and/or Join Rules from a user-selected JSON file and performs a
+/// non-destructive merge into `config/file_sets.json` and `config/join_rules.json`:
+/// - Never overwrites existing local rules or existing file set slots.
+/// - Exact duplicate rules are skipped cleanly.
+/// - Rules with the same name but different definitions are kept alongside the local copy
+///   under a unique `<name>_imported` name so no local edits are ever lost.
+/// - Existing file sets receive any new slots from the import without overwriting existing slots.
+///
 /// Supports:
 /// - Full bundle (`{ "file_sets": {...}, "join_rules": [...] }`)
 /// - Rules file (`{ "join_rules": [...] }`) or raw JSON array of rules
@@ -1153,8 +1163,12 @@ pub fn import_config_json_impl(
     }
 
     let dir = resolve_config_dir(config_dir)?;
-    let file_sets_imported = imported_file_sets.len();
-    let rules_imported = imported_rules.len();
+    let mut file_sets_imported = 0usize;
+    let mut file_sets_merged = 0usize;
+    let mut rules_imported = 0usize;
+    let mut rules_skipped_identical = 0usize;
+    let mut rules_renamed_conflict = 0usize;
+    let mut renamed_rule_names: Vec<String> = Vec::new();
 
     if !imported_file_sets.is_empty() {
         let fs_path = dir.join("file_sets.json");
@@ -1171,7 +1185,24 @@ pub fn import_config_json_impl(
         };
 
         for (name, spec) in imported_file_sets {
-            fs_config.file_sets.insert(name, spec);
+            if let Some(existing_fs) = fs_config.file_sets.get_mut(&name) {
+                let mut added_slot = false;
+                if existing_fs.description.trim().is_empty() && !spec.description.trim().is_empty() {
+                    existing_fs.description = spec.description;
+                }
+                for (slot_name, slot_spec) in spec.slots {
+                    if !existing_fs.slots.contains_key(&slot_name) {
+                        existing_fs.slots.insert(slot_name, slot_spec);
+                        added_slot = true;
+                    }
+                }
+                if added_slot {
+                    file_sets_merged += 1;
+                }
+            } else {
+                fs_config.file_sets.insert(name, spec);
+                file_sets_imported += 1;
+            }
         }
 
         let serialized = serde_json::to_string_pretty(&fs_config)
@@ -1194,11 +1225,28 @@ pub fn import_config_json_impl(
             }
         };
 
-        for rule in imported_rules {
-            if let Some(pos) = rules_file.join_rules.iter().position(|r| r.name == rule.name) {
-                rules_file.join_rules[pos] = rule;
+        for mut rule in imported_rules {
+            if let Some(existing) = rules_file.join_rules.iter().find(|r| r.name == rule.name) {
+                let same = serde_json::to_value(existing).ok() == serde_json::to_value(&rule).ok();
+                if same {
+                    rules_skipped_identical += 1;
+                } else {
+                    // Preserve local copy untouched; save incoming conflicting rule under a unique name
+                    let base = format!("{}_imported", rule.name);
+                    let mut candidate = base.clone();
+                    let mut suffix = 2usize;
+                    while rules_file.join_rules.iter().any(|r| r.name == candidate) {
+                        candidate = format!("{}_{}", base, suffix);
+                        suffix += 1;
+                    }
+                    rule.name = candidate.clone();
+                    rules_file.join_rules.push(rule);
+                    rules_renamed_conflict += 1;
+                    renamed_rule_names.push(candidate);
+                }
             } else {
                 rules_file.join_rules.push(rule);
+                rules_imported += 1;
             }
         }
 
@@ -1210,7 +1258,11 @@ pub fn import_config_json_impl(
 
     Ok(ImportConfigSummary {
         file_sets_imported,
+        file_sets_merged,
         rules_imported,
+        rules_skipped_identical,
+        rules_renamed_conflict,
+        renamed_rule_names,
     })
 }
 

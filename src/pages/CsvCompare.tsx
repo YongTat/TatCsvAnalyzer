@@ -5,6 +5,8 @@ import {
   ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileSpreadsheet,
   FolderOpen,
@@ -31,11 +33,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function shortPathTail(p: string, segments = 2): string {
+  const parts = p.split(/[/\\]+/).filter(Boolean);
+  if (parts.length <= segments) return p;
+  return parts.slice(-segments).join("/");
+}
+
 export const CsvCompare: React.FC<CsvCompareProps> = ({
   folderPath,
   folderCsvs,
 }) => {
   const [compareMode, setCompareMode] = useState<"files" | "folders">("files");
+  const [setupExpanded, setSetupExpanded] = useState<boolean>(true);
 
   // 2-File Diff state
   const [leftPath, setLeftPath] = useState<string>("");
@@ -179,18 +188,6 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
     }
   };
 
-  const handleSwap = () => {
-    if (compareMode === "folders") {
-      setLeftFolder(rightFolder);
-      setRightFolder(leftFolder);
-      setFolderDiff(null);
-    } else {
-      setLeftPath(rightPath);
-      setRightPath(leftPath);
-      setDiff(null);
-    }
-  };
-
   const runFileCompare = async (
     overrideLeft?: string,
     overrideRight?: string,
@@ -216,6 +213,7 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
       setDiff(payload);
       setStatusFilter("all");
       setRowSearch("");
+      setSetupExpanded(false);
     } catch (err) {
       setError(String(err));
       setDiff(null);
@@ -226,8 +224,13 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
 
   const handleCompare = () => runFileCompare();
 
-  const handleCompareFolders = async () => {
-    if (!leftFolder.trim() || !rightFolder.trim()) {
+  const runFolderCompare = async (
+    overrideLeft?: string,
+    overrideRight?: string
+  ) => {
+    const l = (overrideLeft ?? leftFolder).trim();
+    const r = (overrideRight ?? rightFolder).trim();
+    if (!l || !r) {
       setError(
         "Select both Folder A (Baseline) and Folder B (Target) to compare."
       );
@@ -238,17 +241,44 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
     setStatusMsg(null);
     try {
       const payload = await invoke<FolderDiffPayload>("compare_two_folders", {
-        leftFolder: leftFolder.trim(),
-        rightFolder: rightFolder.trim(),
+        leftFolder: l,
+        rightFolder: r,
       });
       setFolderDiff(payload);
       setFolderStatusFilter("all");
       setFolderSearch("");
+      setSetupExpanded(false);
     } catch (err) {
       setError(String(err));
       setFolderDiff(null);
     } finally {
       setFolderRunning(false);
+    }
+  };
+
+  const handleCompareFolders = () => runFolderCompare();
+
+  const handleSwap = (autoRerun = false) => {
+    if (compareMode === "folders") {
+      const nextLeft = rightFolder;
+      const nextRight = leftFolder;
+      setLeftFolder(nextLeft);
+      setRightFolder(nextRight);
+      if (autoRerun && nextLeft.trim() && nextRight.trim()) {
+        runFolderCompare(nextLeft, nextRight);
+      } else {
+        setFolderDiff(null);
+      }
+    } else {
+      const nextLeft = rightPath;
+      const nextRight = leftPath;
+      setLeftPath(nextLeft);
+      setRightPath(nextRight);
+      if (autoRerun && nextLeft.trim() && nextRight.trim()) {
+        runFileCompare(nextLeft, nextRight);
+      } else {
+        setDiff(null);
+      }
     }
   };
 
@@ -353,9 +383,97 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
     [folderCsvs]
   );
 
+  const hasActiveResult =
+    compareMode === "folders" ? Boolean(folderDiff) : Boolean(diff);
+  const showSetupForm = setupExpanded || !hasActiveResult;
+
   return (
     <div className="stack">
-      <div className="card" style={{ marginBottom: 0 }}>
+      <div
+        className="card"
+        style={
+          !showSetupForm
+            ? { padding: "10px 16px", marginBottom: 0 }
+            : { marginBottom: 0 }
+        }
+      >
+        {!showSetupForm ? (
+          <div
+            className="row-flex"
+            style={{
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
+              <span className="row-flex" style={{ fontWeight: 700, fontSize: 13 }}>
+                <GitCompare size={16} color="#38bdf8" />
+                {compareMode === "folders" ? "2 Folders" : "2 Files"}
+              </span>
+              <span
+                className="chip mono"
+                style={{ fontSize: 12, color: "var(--text)" }}
+                title={compareMode === "folders" ? leftFolder : leftPath}
+              >
+                <span className="muted">A:</span>{" "}
+                {shortPathTail(
+                  compareMode === "folders" ? leftFolder : leftPath
+                )}
+              </span>
+              <span className="muted" style={{ fontSize: 12 }}>
+                ↔
+              </span>
+              <span
+                className="chip mono"
+                style={{ fontSize: 12, color: "var(--text)" }}
+                title={compareMode === "folders" ? rightFolder : rightPath}
+              >
+                <span className="muted">B:</span>{" "}
+                {shortPathTail(
+                  compareMode === "folders" ? rightFolder : rightPath
+                )}
+              </span>
+              {compareMode === "files" && diff && diff.key_columns.length > 0 && (
+                <span
+                  className="chip mono"
+                  style={{
+                    fontSize: 11,
+                    color: "#38bdf8",
+                    borderColor: "rgba(56, 189, 248, 0.35)",
+                  }}
+                >
+                  Keys: {diff.key_columns.join(", ")}
+                </span>
+              )}
+            </div>
+
+            <div className="row-flex" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={running || folderRunning}
+                onClick={() => handleSwap(true)}
+                title="Swap Baseline (A) and Target (B) and re-compare"
+              >
+                <ArrowLeftRight size={14} />
+                {running || folderRunning ? "Swapping…" : "Swap A ↔ B"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setSetupExpanded(true)}
+                title="Expand to change files, folders, or key columns"
+              >
+                <ChevronDown size={14} />
+                {compareMode === "folders"
+                  ? "Change Folders"
+                  : "Change Files / Keys"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
         <div className="card-header" style={{ marginBottom: 12 }}>
           <div>
             <h2 className="card-title">
@@ -363,6 +481,17 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
               Compare CSVs &amp; Folders (Diff)
             </h2>
           </div>
+          {hasActiveResult && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setSetupExpanded(false)}
+              title="Collapse setup panel"
+            >
+              <ChevronUp size={14} />
+              Hide Setup
+            </button>
+          )}
         </div>
 
         {/* Prominent 2-Column Mode Selector: Compare 2 CSV Files vs Compare 2 Folders */}
@@ -757,7 +886,7 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
               type="button"
               className="btn"
               style={{ padding: "8px 14px", fontSize: 13 }}
-              onClick={handleSwap}
+              onClick={() => handleSwap(false)}
               disabled={
                 compareMode === "folders"
                   ? !leftFolder && !rightFolder
@@ -815,6 +944,8 @@ export const CsvCompare: React.FC<CsvCompareProps> = ({
             </button>
           )}
         </div>
+          </>
+        )}
       </div>
 
       {error && <div className="alert alert-err">{error}</div>}

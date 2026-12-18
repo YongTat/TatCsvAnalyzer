@@ -629,7 +629,11 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
 
       const summary = await invoke<{
         file_sets_imported: number;
+        file_sets_merged: number;
         rules_imported: number;
+        rules_skipped_identical: number;
+        rules_renamed_conflict: number;
+        renamed_rule_names: string[];
       }>("import_config_json", {
         configDir: workspace?.config_dir ?? null,
         sourcePath: selected,
@@ -637,12 +641,27 @@ export const RuleEditor: React.FC<RuleEditorProps> = ({
       await onConfigReload();
       const parts: string[] = [];
       if (summary.file_sets_imported > 0) {
-        parts.push(`${summary.file_sets_imported} file set(s)`);
+        parts.push(`${summary.file_sets_imported} new file set(s)`);
+      }
+      if (summary.file_sets_merged > 0) {
+        parts.push(`${summary.file_sets_merged} file set(s) merged with new slots`);
       }
       if (summary.rules_imported > 0) {
-        parts.push(`${summary.rules_imported} rule(s)`);
+        parts.push(`${summary.rules_imported} new rule(s)`);
       }
-      setStatusMsg(`Imported ${parts.join(" and ")} from ${selected}`);
+      if (summary.rules_skipped_identical > 0) {
+        parts.push(`${summary.rules_skipped_identical} identical skipped`);
+      }
+      if (summary.rules_renamed_conflict > 0) {
+        parts.push(
+          `${summary.rules_renamed_conflict} conflict(s) kept alongside local copy as ${summary.renamed_rule_names.join(", ")}`
+        );
+      }
+      setStatusMsg(
+        parts.length > 0
+          ? `Merged from ${selected}: ${parts.join(" · ")}`
+          : `No new changes to merge from ${selected} (all items already up to date).`
+      );
     } catch (err) {
       setError(`Import failed: ${String(err)}`);
     }
