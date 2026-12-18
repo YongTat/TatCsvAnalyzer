@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowUpCircle,
   Code2,
   Copy,
   Database,
@@ -18,6 +19,7 @@ import {
 import appLogo from "./assets/logo.png";
 import { FileSetEditorModal } from "./components/FileSetEditorModal";
 import { FileSetPromptModal } from "./components/FileSetPromptModal";
+import { UpdateCheckModal } from "./components/UpdateCheckModal";
 import { CsvCompare } from "./pages/CsvCompare";
 import { CsvExplorerTabs } from "./pages/CsvExplorerTabs";
 import { FileSetsAndPrecheck } from "./pages/FileSetsAndPrecheck";
@@ -113,12 +115,22 @@ export const App: React.FC = () => {
   const [folderCsvs, setFolderCsvs] = useState<FolderCsvEntry[]>([]);
   const [promptOpen, setPromptOpen] = useState<boolean>(true);
   const [fileSetEditorOpen, setFileSetEditorOpen] = useState<boolean>(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [appVersion, setAppVersion] = useState<string>("v0.1.0");
   const [explorerLaunch, setExplorerLaunch] =
     useState<ExplorerSqlLaunchRequest | null>(null);
   const [generatorSqlSeed, setGeneratorSqlSeed] = useState<{
     id: number;
     sql: string;
   } | null>(null);
+
+  useEffect(() => {
+    invoke<string>("get_app_version")
+      .then((v) => {
+        if (v && v.trim()) setAppVersion(v.trim());
+      })
+      .catch(() => {});
+  }, []);
 
   // Persisted Pre-Analysis state (survives tab switches)
   const [precheckSnapshot, setPrecheckSnapshot] =
@@ -434,6 +446,15 @@ export const App: React.FC = () => {
             >
               <RefreshCw size={13} />
             </button>
+            <button
+              className="btn btn-sm mono"
+              style={{ fontSize: 11, padding: "4px 8px" }}
+              onClick={() => setUpdateModalOpen(true)}
+              title="Check for Updates (manual, opt-in)"
+            >
+              <ArrowUpCircle size={13} />
+              {appVersion}
+            </button>
           </div>
 
           <div className="window-controls" aria-label="Window controls">
@@ -583,6 +604,12 @@ export const App: React.FC = () => {
         folderCsvs={folderCsvs}
         onConfigReload={loadConfig}
         onClose={() => setFileSetEditorOpen(false)}
+      />
+
+      <UpdateCheckModal
+        isOpen={updateModalOpen}
+        currentVersion={appVersion}
+        onClose={() => setUpdateModalOpen(false)}
       />
     </div>
   );

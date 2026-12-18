@@ -41,7 +41,16 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri Windows executable
-        run: npx tauri build --no-bundle
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $env:TAT_APP_VERSION = "${{ github.ref_name }}"
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $env:TAT_APP_VERSION = "main-$shortSha"
+          }
+          Write-Host "Building TatCsvAnalyser version: $env:TAT_APP_VERSION"
+          npx tauri build --no-bundle
 
       - name: Package portable Demo bundle (exe + config + Demo testcases)
         shell: pwsh
