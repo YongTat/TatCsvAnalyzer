@@ -27,6 +27,34 @@ interface ExplorerTabEntry {
   initialProfile: SingleCsvProfilePayload | null;
 }
 
+function normalizeTableKey(raw: string): string {
+  return raw.trim().replace(/\.csv$/i, "").toLowerCase();
+}
+
+function makeUniqueTabTitle(
+  desired: string,
+  tabs: ExplorerTabEntry[],
+  excludeTabId?: string
+): string {
+  const base = desired.trim();
+  if (!base) return "tab";
+  const hasCsvExt = /\.csv$/i.test(base);
+  const stem = base.replace(/\.csv$/i, "");
+  const taken = new Set(
+    tabs
+      .filter((t) => t.id !== excludeTabId)
+      .map((t) => normalizeTableKey(t.customTableName || t.title))
+  );
+  if (!taken.has(stem.toLowerCase()) && stem.toLowerCase() !== "data") {
+    return base;
+  }
+  let n = 2;
+  while (taken.has(`${stem}_${n}`.toLowerCase())) {
+    n++;
+  }
+  return hasCsvExt ? `${stem}_${n}.csv` : `${stem}_${n}`;
+}
+
 export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
   folderPath,
   folderCsvs,
@@ -48,10 +76,12 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
   const [activeTabId, setActiveTabId] = useState<string>("csv-tab-1");
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
+  const [renameError, setRenameError] = useState<string | null>(null);
   const [combineOpen, setCombineOpen] = useState<boolean>(false);
 
   const startRenameTab = (tab: ExplorerTabEntry, e: React.MouseEvent) => {
     e.stopPropagation();
+    setRenameError(null);
     setActiveTabId(tab.id);
     setEditingTabId(tab.id);
     setEditingTitle(tab.title);
@@ -60,19 +90,49 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
   const commitRenameTab = () => {
     if (!editingTabId) return;
     const trimmed = editingTitle.trim();
-    if (trimmed) {
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === editingTabId
-            ? {
-                ...t,
-                title: trimmed,
-                customTableName: trimmed.replace(/\.csv$/i, ""),
-              }
-            : t
-        )
-      );
+    if (!trimmed) {
+      setEditingTabId(null);
+      return;
     }
+
+    const desiredKey = normalizeTableKey(trimmed);
+    if (!desiredKey) {
+      setRenameError("Tab name cannot be empty.");
+      setEditingTabId(null);
+      return;
+    }
+    if (desiredKey === "data") {
+      setRenameError(
+        `Cannot rename tab to "${trimmed}" — "data" is reserved as the alias for the active tab in SQL queries.`
+      );
+      setEditingTabId(null);
+      return;
+    }
+    const conflict = tabs.find(
+      (t) =>
+        t.id !== editingTabId &&
+        normalizeTableKey(t.customTableName || t.title) === desiredKey
+    );
+    if (conflict) {
+      setRenameError(
+        `Cannot rename tab to "${trimmed}" — another open tab ("${conflict.title}") already uses that SQL table name.`
+      );
+      setEditingTabId(null);
+      return;
+    }
+
+    setRenameError(null);
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === editingTabId
+          ? {
+              ...t,
+              title: trimmed,
+              customTableName: trimmed.replace(/\.csv$/i, ""),
+            }
+          : t
+      )
+    );
     setEditingTabId(null);
   };
 
@@ -97,12 +157,21 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
     setTabs((prev) => {
       const emptyTab = prev.find((t) => !t.loaded);
       if (emptyTab) {
+        const uniqueTitle = makeUniqueTabTitle(
+          result.profile.file_name,
+          prev,
+          emptyTab.id
+        );
+        const deduped = uniqueTitle !== result.profile.file_name;
         setActiveTabId(emptyTab.id);
         return prev.map((t) =>
           t.id === emptyTab.id
             ? {
                 ...t,
-                title: result.profile.file_name,
+                title: uniqueTitle,
+                customTableName: deduped
+                  ? uniqueTitle.replace(/\.csv$/i, "")
+                  : undefined,
                 resultId: result.profile.result_id,
                 columns: result.profile.columns,
                 loaded: true,
@@ -112,12 +181,17 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
         );
       }
       const id = `csv-tab-${nextIdRef.current++}`;
+      const uniqueTitle = makeUniqueTabTitle(result.profile.file_name, prev);
+      const deduped = uniqueTitle !== result.profile.file_name;
       setActiveTabId(id);
       return [
         ...prev,
         {
           id,
-          title: result.profile.file_name,
+          title: uniqueTitle,
+          customTableName: deduped
+            ? uniqueTitle.replace(/\.csv$/i, "")
+            : undefined,
           resultId: result.profile.result_id,
           columns: result.profile.columns,
           loaded: true,
@@ -155,13 +229,27 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
   };
 
   const updateTabTitle = useCallback((tabId: string, title: string) => {
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === tabId && (t.title !== title || !t.loaded || t.customTableName)
-          ? { ...t, title, customTableName: undefined, loaded: true }
+    setTabs((prev) => {
+      const uniqueTitle = makeUniqueTabTitle(title, prev, tabId);
+      const deduped = uniqueTitle !== title;
+      return prev.map((t) =>
+        t.id === tabId &&
+        (t.title !== uniqueTitle ||
+          !t.loaded ||
+          (deduped
+            ? t.customTableName !== uniqueTitle.replace(/\.csv$/i, "")
+            : Boolean(t.customTableName)))
+          ? {
+              ...t,
+              title: uniqueTitle,
+              customTableName: deduped
+                ? uniqueTitle.replace(/\.csv$/i, "")
+                : undefined,
+              loaded: true,
+            }
           : t
-      )
-    );
+      );
+    });
   }, []);
 
   const updateTabProfile = useCallback(
@@ -353,6 +441,35 @@ export const CsvExplorerTabs: React.FC<CsvExplorerTabsProps> = ({
           Combine CSVs
         </button>
       </div>
+
+      {renameError && (
+        <div
+          className="alert alert-err row-flex"
+          style={{
+            justifyContent: "space-between",
+            padding: "6px 12px",
+            fontSize: 12,
+            marginBottom: 0,
+          }}
+        >
+          <span>{renameError}</span>
+          <button
+            type="button"
+            onClick={() => setRenameError(null)}
+            style={{
+              background: "none",
+              border: "none",
+              color: "inherit",
+              cursor: "pointer",
+              padding: 2,
+              display: "inline-flex",
+            }}
+            aria-label="Dismiss"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       {/* Keep every open CSV tab mounted so switching tabs is instant with zero reload */}
       {tabs.map((tab) => {

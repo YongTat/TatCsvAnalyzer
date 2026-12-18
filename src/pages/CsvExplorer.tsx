@@ -11,18 +11,19 @@ import {
   Code2,
   Download,
   FileSearch,
-  Filter,
   FolderOpen,
   KeyRound,
   Play,
   RefreshCw,
   Table2,
-  X,
 } from "lucide-react";
 import { ResultPivotView } from "../components/ResultPivotView";
 import { SearchableSelect } from "../components/SearchableSelect";
 import { SqlAutocompleteTextarea } from "../components/SqlAutocompleteTextarea";
-import { VirtualPreviewTable } from "../components/VirtualPreviewTable";
+import {
+  TableColumnFilter,
+  VirtualPreviewTable,
+} from "../components/VirtualPreviewTable";
 import {
   DuplicateCheckPayload,
   ExplorerSqlLaunchRequest,
@@ -93,14 +94,11 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   const [page, setPage] = useState<PreviewPage | null>(null);
   const [pageLoading, setPageLoading] = useState<boolean>(false);
   const [pageLimit, setPageLimit] = useState<number>(100);
-  const [filterCol, setFilterCol] = useState<string>("");
-  const [filterVal, setFilterVal] = useState<string>("");
-  const [nullsOnly, setNullsOnly] = useState<boolean>(false);
-  const [appliedFilter, setAppliedFilter] = useState<{
-    col: string;
-    val: string;
-    nullsOnly: boolean;
-  }>({ col: "", val: "", nullsOnly: false });
+  const [appliedFilter, setAppliedFilter] = useState<TableColumnFilter>({
+    col: "",
+    val: "",
+    nullsOnly: false,
+  });
 
   // Column profile filter state
   const [profileSearch, setProfileSearch] = useState<string>("");
@@ -179,9 +177,6 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       setSqlPage(null);
       setSqlError(null);
       const emptyFilter = { col: "", val: "", nullsOnly: false };
-      setFilterCol("");
-      setFilterVal("");
-      setNullsOnly(false);
       setAppliedFilter(emptyFilter);
 
       try {
@@ -322,29 +317,19 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     }
   };
 
-  const handleApplyFilter = async () => {
+  const handleFilterChange = async (nextFilter: TableColumnFilter) => {
     if (!profile) return;
-    const nextFilter = { col: filterCol, val: filterVal, nullsOnly };
     setAppliedFilter(nextFilter);
     await loadPage(profile.result_id, 0, pageLimit, nextFilter);
   };
 
-  const handleClearFilter = async () => {
-    if (!profile) return;
-    const empty = { col: "", val: "", nullsOnly: false };
-    setFilterCol("");
-    setFilterVal("");
-    setNullsOnly(false);
-    setAppliedFilter(empty);
-    await loadPage(profile.result_id, 0, pageLimit, empty);
-  };
-
   const handleJumpToNulls = async (colName: string) => {
     if (!profile) return;
-    const nextFilter = { col: colName, val: "", nullsOnly: true };
-    setFilterCol(colName);
-    setFilterVal("");
-    setNullsOnly(true);
+    const nextFilter: TableColumnFilter = {
+      col: colName,
+      val: "",
+      nullsOnly: true,
+    };
     setAppliedFilter(nextFilter);
     setSubTab("preview");
     await loadPage(profile.result_id, 0, pageLimit, nextFilter);
@@ -510,10 +495,6 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       return true;
     });
   }, [profile, profileSearch, issuesOnly]);
-
-  const hasActiveFilter = Boolean(
-    appliedFilter.col && (appliedFilter.nullsOnly || appliedFilter.val.trim())
-  );
 
   return (
     <div className="stack">
@@ -840,87 +821,15 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
               <span className="chip mono">{profile.file_name}</span>
             </div>
 
-            {/* SUB-TAB 1: DATA PREVIEW WITH FILTER */}
+            {/* SUB-TAB 1: DATA PREVIEW WITH IN-HEADER FILTER & DRAG-REORDER */}
             {subTab === "preview" && (
               <div className="stack">
-                <div
-                  className="row-flex"
-                  style={{
-                    gap: 8,
-                    padding: "10px 12px",
-                    borderRadius: 8,
-                    background: "rgba(15, 23, 42, 0.45)",
-                    border: "1px solid var(--border)",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <Filter size={14} color="#38bdf8" />
-                  <div style={{ width: 220 }}>
-                    <SearchableSelect
-                      options={profile.columns.map((c, idx) => ({
-                        value: c,
-                        label: c,
-                        meta: `#${idx + 1}`,
-                      }))}
-                      value={filterCol}
-                      onChange={(val) => setFilterCol(val)}
-                      placeholder="Filter column…"
-                      searchPlaceholder="Search column name..."
-                      emptyMessage="No matching columns"
-                    />
-                  </div>
-
-                  <input
-                    className="input"
-                    style={{ width: 220 }}
-                    placeholder="Contains text (case-insensitive)…"
-                    value={filterVal}
-                    disabled={nullsOnly || !filterCol}
-                    onChange={(e) => setFilterVal(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") handleApplyFilter();
-                    }}
-                  />
-
-                  <label
-                    className="row-flex"
-                    style={{ fontSize: 12, cursor: "pointer", gap: 6 }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={nullsOnly}
-                      disabled={!filterCol}
-                      onChange={(e) => setNullsOnly(e.target.checked)}
-                    />
-                    Null / Blank only
-                  </label>
-
-                  <button
-                    className="btn btn-sm btn-primary"
-                    disabled={!filterCol || (!nullsOnly && !filterVal.trim())}
-                    onClick={handleApplyFilter}
-                  >
-                    Apply Filter
-                  </button>
-
-                  {hasActiveFilter && (
-                    <button className="btn btn-sm" onClick={handleClearFilter}>
-                      <X size={13} />
-                      Clear
-                    </button>
-                  )}
-
-                  {hasActiveFilter && page && (
-                    <span className="badge badge-warn">
-                      Filtered: {page.total_rows.toLocaleString()} /{" "}
-                      {profile.row_count.toLocaleString()} rows
-                    </span>
-                  )}
-                </div>
-
                 <VirtualPreviewTable
                   page={page}
                   loading={pageLoading}
+                  activeFilter={appliedFilter}
+                  unfilteredTotalRows={profile.row_count}
+                  onFilterChange={handleFilterChange}
                   onPageChange={(nextOffset) =>
                     loadPage(
                       profile.result_id,
@@ -972,28 +881,76 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                       <span>
                         Query table <span className="mono">data</span> or
                       </span>
-                      <input
-                        className="input mono"
-                        value={tableName}
-                        onChange={(e) => {
-                          const next = e.target.value;
-                          setTableName(next);
-                          const trimmed = next.trim();
-                          if (trimmed) {
-                            onTitleChange?.(trimmed);
-                          }
-                        }}
-                        title="Rename this SQL table (and tab title) to reference it in queries"
-                        placeholder="table_name"
-                        style={{
-                          width: 170,
-                          padding: "2px 7px",
-                          fontSize: 12,
-                          height: 26,
-                          color: "#38bdf8",
-                          borderColor: "rgba(56, 189, 248, 0.35)",
-                        }}
-                      />
+                      {(() => {
+                        const norm = tableName
+                          .trim()
+                          .replace(/\.csv$/i, "")
+                          .toLowerCase();
+                        const isReserved = norm === "data";
+                        const isDuplicate =
+                          norm.length > 0 &&
+                          otherOpenTables.some(
+                            (t) => t.name.trim().toLowerCase() === norm
+                          );
+                        const hasConflict = isReserved || isDuplicate;
+                        return (
+                          <>
+                            <input
+                              className="input mono"
+                              value={tableName}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setTableName(next);
+                                const trimmed = next.trim();
+                                const nextNorm = trimmed
+                                  .replace(/\.csv$/i, "")
+                                  .toLowerCase();
+                                const conflict =
+                                  !nextNorm ||
+                                  nextNorm === "data" ||
+                                  otherOpenTables.some(
+                                    (t) =>
+                                      t.name.trim().toLowerCase() === nextNorm
+                                  );
+                                if (trimmed && !conflict) {
+                                  onTitleChange?.(trimmed);
+                                }
+                              }}
+                              title={
+                                isReserved
+                                  ? '"data" is reserved for the active tab'
+                                  : isDuplicate
+                                    ? "Another open tab already uses this SQL table name"
+                                    : "Rename this SQL table (and tab title) to reference it in queries"
+                              }
+                              placeholder="table_name"
+                              style={{
+                                width: 170,
+                                padding: "2px 7px",
+                                fontSize: 12,
+                                height: 26,
+                                color: hasConflict ? "#fb7185" : "#38bdf8",
+                                borderColor: hasConflict
+                                  ? "#fb7185"
+                                  : "rgba(56, 189, 248, 0.35)",
+                              }}
+                            />
+                            {hasConflict && (
+                              <span
+                                style={{
+                                  color: "#fb7185",
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {isReserved
+                                  ? '("data" is reserved)'
+                                  : "(duplicate tab name)"}
+                              </span>
+                            )}
+                          </>
+                        );
+                      })()}
                       <span>
                         (or <span className="mono">JOIN</span> other open tabs /
                         folder CSVs). <span className="mono">Ctrl+Enter</span>{" "}

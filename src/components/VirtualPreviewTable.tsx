@@ -1,14 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronLeft, ChevronRight, Maximize2 } from "lucide-react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Filter,
+  Maximize2,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import { PreviewPage } from "../types";
 import { SearchableSelect } from "./SearchableSelect";
+
+export interface TableColumnFilter {
+  col: string;
+  val: string;
+  nullsOnly: boolean;
+}
 
 interface VirtualPreviewTableProps {
   page: PreviewPage | null;
   loading: boolean;
   onPageChange: (nextOffset: number) => void;
   onLimitChange: (nextLimit: number) => void;
+  activeFilter?: TableColumnFilter | null;
+  unfilteredTotalRows?: number;
+  onFilterChange?: (next: TableColumnFilter) => void;
 }
 
 const MIN_COL_WIDTH = 64;
@@ -25,8 +42,8 @@ function computeAutoWidths(columns: string[], rows: string[][]): number[] {
         maxLen = cell.length;
       }
     }
-    const px = maxLen * 8 + 28;
-    return Math.max(84, Math.min(MAX_AUTO_COL_WIDTH, px));
+    const px = maxLen * 8 + 42;
+    return Math.max(92, Math.min(MAX_AUTO_COL_WIDTH, px));
   });
 }
 
@@ -35,26 +52,48 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   loading,
   onPageChange,
   onLimitChange,
+  activeFilter = null,
+  unfilteredTotalRows,
+  onFilterChange,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
 
   const rows = page?.rows ?? [];
   const columns = page?.columns ?? [];
   const columnsKey = columns.join("\0");
 
   const [customWidths, setCustomWidths] = useState<Record<number, number>>({});
+  const [colOrder, setColOrder] = useState<number[]>(() =>
+    columns.map((_, idx) => idx)
+  );
+  const [dragColIdx, setDragColIdx] = useState<number | null>(null);
+  const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
+
   const [copiedCell, setCopiedCell] = useState<{
     key: string;
     preview: string;
   } | null>(null);
   const [flashedColIdx, setFlashedColIdx] = useState<number | null>(null);
 
-  // Reset manual column widths when switching to a table with different columns
+  // In-header column filter popover state
+  const [filterPopover, setFilterPopover] = useState<{
+    colName: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [draftVal, setDraftVal] = useState<string>("");
+  const [draftNullsOnly, setDraftNullsOnly] = useState<boolean>(false);
+
+  // Reset manual column widths & order when switching to a table with different columns
   useEffect(() => {
     setCustomWidths({});
+    setColOrder(columns.map((_, idx) => idx));
     setFlashedColIdx(null);
+    setFilterPopover(null);
   }, [columnsKey]);
 
   useEffect(() => {
@@ -68,39 +107,78 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     };
   }, []);
 
+  // Close filter popover on outside click or Escape
+  useEffect(() => {
+    if (!filterPopover) return;
+    const timer = window.setTimeout(() => filterInputRef.current?.focus(), 0);
+    const onMouseDown = (e: MouseEvent) => {
+      if (popoverRef.current?.contains(e.target as Node)) return;
+      setFilterPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFilterPopover(null);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [filterPopover]);
+
+  const effectiveOrder = useMemo(() => {
+    if (colOrder.length === columns.length) return colOrder;
+    return columns.map((_, idx) => idx);
+  }, [colOrder, columns]);
+
+  const isReordered = useMemo(
+    () => effectiveOrder.some((origIdx, dispIdx) => origIdx !== dispIdx),
+    [effectiveOrder]
+  );
+
   const autoWidths = useMemo(
     () => computeAutoWidths(columns, rows),
     [columns, rows]
   );
 
-  const colWidths = useMemo(
+  const widthByOrigIdx = useMemo(
     () => columns.map((_, idx) => customWidths[idx] ?? autoWidths[idx] ?? 140),
     [columns, customWidths, autoWidths]
   );
 
-  const colOffsets = useMemo(() => {
-    const offsets: number[] = [];
+  const offsetByOrigIdx = useMemo(() => {
+    const offsets: Record<number, number> = {};
     let acc = 0;
-    for (const w of colWidths) {
-      offsets.push(acc);
-      acc += w;
+    for (const origIdx of effectiveOrder) {
+      offsets[origIdx] = acc;
+      acc += widthByOrigIdx[origIdx] ?? 140;
     }
     return offsets;
-  }, [colWidths]);
+  }, [effectiveOrder, widthByOrigIdx]);
 
   const totalTableWidth = useMemo(
-    () => Math.max(colWidths.reduce((sum, w) => sum + w, 0), 200),
-    [colWidths]
+    () =>
+      Math.max(
+        effectiveOrder.reduce(
+          (sum, origIdx) => sum + (widthByOrigIdx[origIdx] ?? 140),
+          0
+        ),
+        200
+      ),
+    [effectiveOrder, widthByOrigIdx]
   );
 
   const columnJumpOptions = useMemo(
     () =>
-      columns.map((c, idx) => ({
-        value: String(idx),
-        label: c,
-        meta: `#${idx + 1}`,
+      effectiveOrder.map((origIdx, dispIdx) => ({
+        value: String(origIdx),
+        label: columns[origIdx],
+        meta: `#${dispIdx + 1}`,
       })),
-    [columns]
+    [effectiveOrder, columns]
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -110,15 +188,16 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     overscan: 12,
   });
 
-  const handleJumpToColumn = (rawIdx: string) => {
-    const idx = Number(rawIdx);
-    if (!Number.isFinite(idx) || idx < 0 || idx >= columns.length) return;
+  const handleJumpToColumn = (rawOrigIdx: string) => {
+    const origIdx = Number(rawOrigIdx);
+    if (!Number.isFinite(origIdx) || origIdx < 0 || origIdx >= columns.length)
+      return;
     const scroller = scrollRef.current;
     if (scroller) {
-      const targetLeft = Math.max(0, (colOffsets[idx] ?? 0) - 24);
+      const targetLeft = Math.max(0, (offsetByOrigIdx[origIdx] ?? 0) - 24);
       scroller.scrollTo({ left: targetLeft, behavior: "smooth" });
     }
-    setFlashedColIdx(idx);
+    setFlashedColIdx(origIdx);
     if (flashTimerRef.current !== null) {
       window.clearTimeout(flashTimerRef.current);
     }
@@ -141,7 +220,11 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     try {
       await navigator.clipboard.writeText(text);
       const preview =
-        text.length > 36 ? `${text.slice(0, 35)}…` : text === "" ? "(empty)" : text;
+        text.length > 36
+          ? `${text.slice(0, 35)}…`
+          : text === ""
+            ? "(empty)"
+            : text;
       setCopiedCell({ key: cellKey, preview });
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -154,11 +237,11 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     }
   };
 
-  const startResize = (colIdx: number, e: React.MouseEvent) => {
+  const startResize = (origIdx: number, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
-    const startW = colWidths[colIdx] ?? 140;
+    const startW = widthByOrigIdx[origIdx] ?? 140;
 
     const onMove = (moveEvent: MouseEvent) => {
       const delta = moveEvent.clientX - startX;
@@ -166,7 +249,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
         MIN_COL_WIDTH,
         Math.min(MAX_DRAG_COL_WIDTH, Math.round(startW + delta))
       );
-      setCustomWidths((prev) => ({ ...prev, [colIdx]: nextW }));
+      setCustomWidths((prev) => ({ ...prev, [origIdx]: nextW }));
     };
 
     const onUp = () => {
@@ -180,14 +263,74 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     window.addEventListener("mouseup", onUp);
   };
 
-  const resetColumnWidth = (colIdx: number, e: React.MouseEvent) => {
+  const resetColumnWidth = (origIdx: number, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setCustomWidths((prev) => {
       const next = { ...prev };
-      delete next[colIdx];
+      delete next[origIdx];
       return next;
     });
+  };
+
+  const handleDropOnCol = (targetOrigIdx: number) => {
+    if (dragColIdx === null || dragColIdx === targetOrigIdx) {
+      setDragColIdx(null);
+      setDropTargetIdx(null);
+      return;
+    }
+    setColOrder((prev) => {
+      const base =
+        prev.length === columns.length ? [...prev] : columns.map((_, i) => i);
+      const fromPos = base.indexOf(dragColIdx);
+      const toPos = base.indexOf(targetOrigIdx);
+      if (fromPos < 0 || toPos < 0) return base;
+      const [moved] = base.splice(fromPos, 1);
+      base.splice(toPos, 0, moved);
+      return base;
+    });
+    setDragColIdx(null);
+    setDropTargetIdx(null);
+  };
+
+  const openColumnFilter = (colName: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const popoverWidth = 264;
+    const left = Math.max(
+      12,
+      Math.min(rect.left, window.innerWidth - popoverWidth - 12)
+    );
+    const top = Math.min(rect.bottom + 6, window.innerHeight - 180);
+
+    if (activeFilter && activeFilter.col === colName) {
+      setDraftVal(activeFilter.val);
+      setDraftNullsOnly(activeFilter.nullsOnly);
+    } else {
+      setDraftVal("");
+      setDraftNullsOnly(false);
+    }
+    setFilterPopover({ colName, top, left });
+  };
+
+  const applyHeaderFilter = () => {
+    if (!filterPopover || !onFilterChange) return;
+    if (!draftNullsOnly && !draftVal.trim()) {
+      onFilterChange({ col: "", val: "", nullsOnly: false });
+    } else {
+      onFilterChange({
+        col: filterPopover.colName,
+        val: draftNullsOnly ? "" : draftVal,
+        nullsOnly: draftNullsOnly,
+      });
+    }
+    setFilterPopover(null);
+  };
+
+  const clearHeaderFilter = () => {
+    if (!onFilterChange) return;
+    onFilterChange({ col: "", val: "", nullsOnly: false });
+    setFilterPopover(null);
   };
 
   if (!page) {
@@ -203,6 +346,11 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   const canPrev = page.offset > 0 && !loading;
   const canNext = page.offset + page.limit < page.total_rows && !loading;
   const hasCustomWidths = Object.keys(customWidths).length > 0;
+  const hasActiveFilter = Boolean(
+    activeFilter &&
+      activeFilter.col &&
+      (activeFilter.nullsOnly || activeFilter.val.trim())
+  );
 
   return (
     <div>
@@ -223,6 +371,42 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             {columns.length} columns)
           </div>
 
+          {hasActiveFilter && activeFilter && (
+            <span
+              className="badge badge-warn row-flex"
+              style={{ gap: 6, fontSize: 11 }}
+            >
+              <Filter size={11} />
+              <span className="mono">{activeFilter.col}</span>
+              {activeFilter.nullsOnly
+                ? "is null/blank"
+                : `contains "${activeFilter.val}"`}
+              {typeof unfilteredTotalRows === "number" && (
+                <span>
+                  ({page.total_rows.toLocaleString()} /{" "}
+                  {unfilteredTotalRows.toLocaleString()})
+                </span>
+              )}
+              {onFilterChange && (
+                <button
+                  type="button"
+                  onClick={clearHeaderFilter}
+                  title="Clear filter"
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "inherit",
+                    cursor: "pointer",
+                    padding: 0,
+                    display: "inline-flex",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </span>
+          )}
+
           {copiedCell ? (
             <span
               className="badge badge-ok row-flex"
@@ -233,8 +417,9 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             </span>
           ) : (
             <span className="muted" style={{ fontSize: 11 }}>
-              Click cell to copy · Shift+Scroll for horizontal · Drag edge to
-              resize
+              Drag headers to reorder · Click{" "}
+              {onFilterChange ? "funnel to filter · " : ""}cell to copy ·
+              Shift+Scroll horizontal
             </span>
           )}
         </div>
@@ -251,6 +436,18 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                 emptyMessage="No matching columns"
               />
             </div>
+          )}
+
+          {isReordered && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setColOrder(columns.map((_, idx) => idx))}
+              title="Restore original column order"
+            >
+              <RotateCcw size={12} />
+              Reset Order
+            </button>
           )}
 
           {hasCustomWidths && (
@@ -308,30 +505,70 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
         >
           <div style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}>
             <div className="vtable-header">
-              {columns.map((colName, cIdx) => {
-                const w = colWidths[cIdx] ?? 140;
-                const hdrKey = `hdr:${cIdx}`;
+              {effectiveOrder.map((origIdx) => {
+                const colName = columns[origIdx];
+                const w = widthByOrigIdx[origIdx] ?? 140;
+                const hdrKey = `hdr:${origIdx}`;
                 const isCopied = copiedCell?.key === hdrKey;
-                const isFlashed = flashedColIdx === cIdx;
+                const isFlashed = flashedColIdx === origIdx;
+                const isFilteredCol =
+                  hasActiveFilter && activeFilter?.col === colName;
+                const isDragging = dragColIdx === origIdx;
+                const isDropTarget =
+                  dropTargetIdx === origIdx &&
+                  dragColIdx !== null &&
+                  dragColIdx !== origIdx;
+
                 return (
                   <div
-                    key={`${colName}-${cIdx}`}
+                    key={`${colName}-${origIdx}`}
                     className="vtable-cell"
+                    draggable
+                    onDragStart={(e) => {
+                      setDragColIdx(origIdx);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", String(origIdx));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragColIdx === null) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dropTargetIdx !== origIdx) {
+                        setDropTargetIdx(origIdx);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      handleDropOnCol(origIdx);
+                    }}
+                    onDragEnd={() => {
+                      setDragColIdx(null);
+                      setDropTargetIdx(null);
+                    }}
                     onClick={() => handleCopyText(colName, hdrKey)}
-                    title={`${colName} (click to copy column name)`}
+                    title={`${colName} (drag to reorder · click to copy)`}
                     style={{
                       flex: `0 0 ${w}px`,
                       width: w,
                       position: "relative",
-                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 4,
+                      cursor: isDragging ? "grabbing" : "grab",
                       userSelect: "none",
+                      opacity: isDragging ? 0.5 : 1,
                       background:
                         isCopied || isFlashed
                           ? "rgba(56, 189, 248, 0.28)"
+                          : isFilteredCol
+                            ? "rgba(56, 189, 248, 0.14)"
+                            : undefined,
+                      boxShadow: isDropTarget
+                        ? "inset 3px 0 0 #38bdf8"
+                        : isFlashed
+                          ? "inset 0 -2px 0 #38bdf8"
                           : undefined,
-                      boxShadow: isFlashed
-                        ? "inset 0 -2px 0 #38bdf8"
-                        : undefined,
                       transition: "background 0.2s ease",
                     }}
                   >
@@ -340,14 +577,49 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                         display: "block",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
-                        paddingRight: 6,
+                        whiteSpace: "nowrap",
+                        flex: 1,
+                        minWidth: 0,
                       }}
                     >
                       {colName}
                     </span>
+
+                    {onFilterChange && (
+                      <button
+                        type="button"
+                        draggable={false}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => openColumnFilter(colName, e)}
+                        title={
+                          isFilteredCol
+                            ? `Filtered on ${colName} (click to edit or clear)`
+                            : `Filter ${colName}`
+                        }
+                        style={{
+                          background: isFilteredCol
+                            ? "rgba(56, 189, 248, 0.25)"
+                            : "transparent",
+                          border: "none",
+                          borderRadius: 4,
+                          color: isFilteredCol ? "#38bdf8" : "var(--text-muted)",
+                          cursor: "pointer",
+                          padding: "2px 4px",
+                          marginRight: 4,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          flexShrink: 0,
+                          opacity: isFilteredCol ? 1 : 0.65,
+                        }}
+                      >
+                        <Filter size={11} />
+                      </button>
+                    )}
+
                     <div
-                      onMouseDown={(e) => startResize(cIdx, e)}
-                      onDoubleClick={(e) => resetColumnWidth(cIdx, e)}
+                      draggable={false}
+                      onMouseDown={(e) => startResize(origIdx, e)}
+                      onDoubleClick={(e) => resetColumnWidth(origIdx, e)}
                       onClick={(e) => e.stopPropagation()}
                       title="Drag to resize column (double-click to auto-fit)"
                       style={{
@@ -386,13 +658,14 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                       transform: `translateY(${vRow.start}px)`,
                     }}
                   >
-                    {row.map((val, cIdx) => {
-                      const w = colWidths[cIdx] ?? 140;
-                      const cellKey = `${vRow.index}:${cIdx}`;
+                    {effectiveOrder.map((origIdx) => {
+                      const val = row[origIdx] ?? "";
+                      const w = widthByOrigIdx[origIdx] ?? 140;
+                      const cellKey = `${vRow.index}:${origIdx}`;
                       const isCopied = copiedCell?.key === cellKey;
                       return (
                         <div
-                          key={cIdx}
+                          key={origIdx}
                           className="vtable-cell"
                           onClick={() => handleCopyText(val, cellKey)}
                           title={
@@ -428,6 +701,111 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Floating In-Header Column Filter Popover */}
+      {filterPopover && onFilterChange && (
+        <div
+          ref={popoverRef}
+          style={{
+            position: "fixed",
+            top: filterPopover.top,
+            left: filterPopover.left,
+            width: 264,
+            zIndex: 2000,
+            background: "#0f172a",
+            border: "1px solid var(--accent)",
+            borderRadius: 10,
+            padding: 12,
+            boxShadow: "0 14px 36px rgba(0, 0, 0, 0.65)",
+          }}
+        >
+          <div
+            className="row-flex"
+            style={{
+              justifyContent: "space-between",
+              marginBottom: 8,
+            }}
+          >
+            <span
+              className="mono"
+              style={{
+                fontSize: 12,
+                fontWeight: 700,
+                color: "#38bdf8",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={filterPopover.colName}
+            >
+              Filter: {filterPopover.colName}
+            </span>
+            <button
+              type="button"
+              onClick={() => setFilterPopover(null)}
+              style={{
+                background: "none",
+                border: "none",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                padding: 2,
+                display: "inline-flex",
+              }}
+              aria-label="Close filter"
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          <input
+            ref={filterInputRef}
+            className="input mono"
+            style={{ width: "100%", marginBottom: 8, fontSize: 12 }}
+            placeholder="Contains text (case-insensitive)…"
+            value={draftVal}
+            disabled={draftNullsOnly}
+            onChange={(e) => setDraftVal(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                applyHeaderFilter();
+              }
+            }}
+          />
+
+          <label
+            className="row-flex"
+            style={{ fontSize: 12, cursor: "pointer", gap: 6, marginBottom: 10 }}
+          >
+            <input
+              type="checkbox"
+              checked={draftNullsOnly}
+              onChange={(e) => setDraftNullsOnly(e.target.checked)}
+            />
+            Null / Blank only
+          </label>
+
+          <div
+            className="row-flex"
+            style={{ justifyContent: "space-between", gap: 6 }}
+          >
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={clearHeaderFilter}
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={applyHeaderFilter}
+            >
+              Apply Filter
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
