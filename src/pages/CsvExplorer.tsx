@@ -23,6 +23,7 @@ import { SqlAutocompleteTextarea } from "../components/SqlAutocompleteTextarea";
 import {
   ColumnDistinctValuesResponse,
   TableColumnFilter,
+  TableSortSpec,
   VirtualPreviewTable,
 } from "../components/VirtualPreviewTable";
 import {
@@ -91,11 +92,12 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     "preview"
   );
 
-  // Filtered preview state (supports multiple simultaneous column filters with AND logic)
+  // Filtered & sorted preview state (supports multiple simultaneous column filters with AND logic)
   const [page, setPage] = useState<PreviewPage | null>(null);
   const [pageLoading, setPageLoading] = useState<boolean>(false);
   const [pageLimit, setPageLimit] = useState<number>(100);
   const [appliedFilters, setAppliedFilters] = useState<TableColumnFilter[]>([]);
+  const [sortSpec, setSortSpec] = useState<TableSortSpec | null>(null);
 
   // Column profile filter state
   const [profileSearch, setProfileSearch] = useState<string>("");
@@ -135,7 +137,8 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       resultId: string,
       offset: number,
       limit: number,
-      flts: TableColumnFilter[]
+      flts: TableColumnFilter[],
+      sort: TableSortSpec | null = null
     ) => {
       setPageLoading(true);
       try {
@@ -147,6 +150,8 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
             nulls_only: f.nullsOnly,
             selected_values: f.selectedValues ?? [],
           })),
+          sortColumn: sort?.col ?? null,
+          sortDesc: sort?.desc ?? false,
           offset,
           limit,
         });
@@ -177,6 +182,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       setSqlPage(null);
       setSqlError(null);
       setAppliedFilters([]);
+      setSortSpec(null);
 
       try {
         let res: SingleCsvProfilePayload;
@@ -213,7 +219,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setPickerExpanded(false);
         onTitleChange?.(res.file_name);
         onProfileChange?.(res.result_id, res.columns);
-        await loadPage(res.result_id, 0, pageLimit, []);
+        await loadPage(res.result_id, 0, pageLimit, [], null);
         return res;
       } catch (err) {
         setError(String(err));
@@ -235,8 +241,10 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     setProfile(initialProfile);
     setPickerExpanded(false);
     setTableName(initialProfile.file_name.replace(/\.csv$/i, ""));
+    setAppliedFilters([]);
+    setSortSpec(null);
     onProfileChange?.(initialProfile.result_id, initialProfile.columns);
-    loadPage(initialProfile.result_id, 0, pageLimit, []);
+    loadPage(initialProfile.result_id, 0, pageLimit, [], null);
   }, [initialProfile, loadPage, pageLimit, onProfileChange]);
 
   // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
@@ -315,7 +323,13 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
   const handleFiltersChange = async (nextFilters: TableColumnFilter[]) => {
     if (!profile) return;
     setAppliedFilters(nextFilters);
-    await loadPage(profile.result_id, 0, pageLimit, nextFilters);
+    await loadPage(profile.result_id, 0, pageLimit, nextFilters, sortSpec);
+  };
+
+  const handleSortChange = async (nextSort: TableSortSpec | null) => {
+    if (!profile) return;
+    setSortSpec(nextSort);
+    await loadPage(profile.result_id, 0, pageLimit, appliedFilters, nextSort);
   };
 
   const fetchDistinctValues = useCallback(
@@ -353,7 +367,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     ];
     setAppliedFilters(nextFilters);
     setSubTab("preview");
-    await loadPage(profile.result_id, 0, pageLimit, nextFilters);
+    await loadPage(profile.result_id, 0, pageLimit, nextFilters, sortSpec);
   };
 
   const toggleDupKeyCol = (colName: string) => {
@@ -852,17 +866,26 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                   unfilteredTotalRows={profile.row_count}
                   onFiltersChange={handleFiltersChange}
                   onFetchDistinctValues={fetchDistinctValues}
+                  sort={sortSpec}
+                  onSortChange={handleSortChange}
                   onPageChange={(nextOffset) =>
                     loadPage(
                       profile.result_id,
                       nextOffset,
                       pageLimit,
-                      appliedFilters
+                      appliedFilters,
+                      sortSpec
                     )
                   }
                   onLimitChange={(nextLimit) => {
                     setPageLimit(nextLimit);
-                    loadPage(profile.result_id, 0, nextLimit, appliedFilters);
+                    loadPage(
+                      profile.result_id,
+                      0,
+                      nextLimit,
+                      appliedFilters,
+                      sortSpec
+                    );
                   }}
                 />
               </div>

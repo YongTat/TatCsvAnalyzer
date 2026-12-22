@@ -2089,11 +2089,25 @@ pub fn get_multi_filtered_result_page_impl(
     offset: usize,
     limit: usize,
 ) -> Result<PreviewPage, String> {
+    get_multi_filtered_sorted_result_page_impl(result_id, filters, None, false, offset, limit)
+}
+
+/// Paginated preview with zero or more simultaneous column filters (AND logic)
+/// and optional full-dataset single-column sorting (nulls last).
+pub fn get_multi_filtered_sorted_result_page_impl(
+    result_id: &str,
+    filters: &[ColumnFilterSpec],
+    sort_column: Option<&str>,
+    sort_desc: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<PreviewPage, String> {
     let any_active = filters.iter().any(|f| {
         !f.col.trim().is_empty()
             && (f.nulls_only || !f.val.trim().is_empty() || !f.selected_values.is_empty())
     });
-    if !any_active {
+    let scol_trimmed = sort_column.map(str::trim).filter(|s| !s.is_empty());
+    if !any_active && scol_trimmed.is_none() {
         return get_result_page_impl(result_id, offset, limit);
     }
 
@@ -2107,7 +2121,7 @@ pub fn get_multi_filtered_result_page_impl(
         .map_err(|e| format!("Failed reading schema for '{}': {}", result_id, e))?;
     let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
 
-    let filtered_lf = apply_column_filters(lf, &available_cols, filters)?;
+    let mut filtered_lf = apply_column_filters(lf, &available_cols, filters)?;
 
     let count_df = filtered_lf
         .clone()
@@ -2125,6 +2139,16 @@ pub fn get_multi_filtered_result_page_impl(
             _ => None,
         })
         .unwrap_or(0);
+
+    if let Some(scol) = scol_trimmed {
+        let resolved_sort = resolve_column_name(&available_cols, scol, "preview sort")?;
+        filtered_lf = filtered_lf.sort(
+            [resolved_sort.as_str()],
+            SortMultipleOptions::default()
+                .with_order_descending(sort_desc)
+                .with_nulls_last(true),
+        );
+    }
 
     let page_df = filtered_lf
         .slice(offset as i64, safe_limit as u32)

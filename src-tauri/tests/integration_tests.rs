@@ -1921,3 +1921,39 @@ fn test_multi_column_filter_and_distinct_values() {
     assert_eq!(distinct.values.len(), 2);
 }
 
+#[test]
+fn test_explorer_column_sorting_numeric_and_nulls_last() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("sort_test.csv");
+    fs::write(&csv_path, "VAL\n100\n9\n\n86.5\n").unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    assert_eq!(profile.row_count, 4);
+
+    let asc_page = tat_csv_analyser_lib::engine::get_multi_filtered_sorted_result_page_impl(
+        &profile.result_id,
+        &[],
+        Some("VAL"),
+        false,
+        0,
+        50,
+    )
+    .unwrap();
+    let asc_vals: Vec<String> = asc_page.rows.into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(asc_vals, vec!["9.0", "86.5", "100.0", ""]);
+
+    let desc_page = tat_csv_analyser_lib::engine::get_multi_filtered_sorted_result_page_impl(
+        &profile.result_id,
+        &[],
+        Some("val"),
+        true,
+        0,
+        50,
+    )
+    .unwrap();
+    let desc_vals: Vec<String> = desc_page.rows.into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(desc_vals, vec!["100.0", "86.5", "9.0", ""]);
+}
+
+

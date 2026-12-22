@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -17,6 +20,11 @@ export interface TableColumnFilter {
   val: string;
   nullsOnly: boolean;
   selectedValues?: string[];
+}
+
+export interface TableSortSpec {
+  col: string;
+  desc: boolean;
 }
 
 export interface ColumnDistinctValuesResponse {
@@ -39,6 +47,8 @@ interface VirtualPreviewTableProps {
     otherFilters: TableColumnFilter[],
     search: string
   ) => Promise<ColumnDistinctValuesResponse>;
+  sort?: TableSortSpec | null;
+  onSortChange?: (next: TableSortSpec | null) => void;
 }
 
 const MIN_COL_WIDTH = 64;
@@ -78,6 +88,8 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   unfilteredTotalRows,
   onFiltersChange,
   onFetchDistinctValues,
+  sort = null,
+  onSortChange,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -482,6 +494,41 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             ({columns.length} columns)
           </div>
 
+          {sort && (
+            <span
+              className="badge row-flex"
+              style={{
+                gap: 5,
+                fontSize: 11,
+                border: "1px solid rgba(56, 189, 248, 0.45)",
+                background: "rgba(56, 189, 248, 0.14)",
+                color: "#38bdf8",
+              }}
+            >
+              {sort.desc ? <ArrowDown size={11} /> : <ArrowUp size={11} />}
+              <span>Sort:</span>
+              <span className="mono">{sort.col}</span>
+              <span>{sort.desc ? "↓" : "↑"}</span>
+              {onSortChange && (
+                <button
+                  type="button"
+                  onClick={() => onSortChange(null)}
+                  title={`Clear sort on ${sort.col}`}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "inherit",
+                    cursor: "pointer",
+                    padding: 0,
+                    display: "inline-flex",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </span>
+          )}
+
           {effectiveFilters.map((f) => {
             const label = f.nullsOnly
               ? "is null/blank"
@@ -638,11 +685,27 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                 const isFilteredCol = effectiveFilters.some(
                   (f) => f.col.toLowerCase() === colName.toLowerCase()
                 );
+                const isSortedCol = Boolean(
+                  sort && sort.col.toLowerCase() === colName.toLowerCase()
+                );
+                const isSortDesc = isSortedCol && Boolean(sort?.desc);
                 const isDragging = dragColIdx === origIdx;
                 const isDropTarget =
                   dropTargetIdx === origIdx &&
                   dragColIdx !== null &&
                   dragColIdx !== origIdx;
+
+                const cycleSort = (e: React.MouseEvent) => {
+                  e.stopPropagation();
+                  if (!onSortChange) return;
+                  if (!isSortedCol) {
+                    onSortChange({ col: colName, desc: false });
+                  } else if (!isSortDesc) {
+                    onSortChange({ col: colName, desc: true });
+                  } else {
+                    onSortChange(null);
+                  }
+                };
 
                 return (
                   <div
@@ -686,7 +749,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                       background:
                         isCopied || isFlashed
                           ? "rgba(56, 189, 248, 0.28)"
-                          : isFilteredCol
+                          : isFilteredCol || isSortedCol
                             ? "rgba(56, 189, 248, 0.14)"
                             : undefined,
                       boxShadow: isDropTarget
@@ -709,6 +772,44 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                     >
                       {colName}
                     </span>
+
+                    {onSortChange && (
+                      <button
+                        type="button"
+                        draggable={false}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={cycleSort}
+                        title={
+                          !isSortedCol
+                            ? `Sort ${colName} ascending`
+                            : !isSortDesc
+                              ? `Sorted ${colName} ascending (click for descending)`
+                              : `Sorted ${colName} descending (click to clear sort)`
+                        }
+                        style={{
+                          background: isSortedCol
+                            ? "rgba(56, 189, 248, 0.25)"
+                            : "transparent",
+                          border: "none",
+                          borderRadius: 4,
+                          color: isSortedCol ? "#38bdf8" : "var(--text-muted)",
+                          cursor: "pointer",
+                          padding: "2px 4px",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          flexShrink: 0,
+                          opacity: isSortedCol ? 1 : 0.6,
+                        }}
+                      >
+                        {!isSortedCol ? (
+                          <ArrowUpDown size={11} />
+                        ) : isSortDesc ? (
+                          <ArrowDown size={11} />
+                        ) : (
+                          <ArrowUp size={11} />
+                        )}
+                      </button>
+                    )}
 
                     {onFiltersChange && (
                       <button
