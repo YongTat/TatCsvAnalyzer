@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Filter,
+  GripVertical,
   Maximize2,
   RotateCcw,
   X,
@@ -96,6 +97,8 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   const flashTimerRef = useRef<number | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const justDraggedRef = useRef<boolean>(false);
+  const headerCellRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   const rows = page?.rows ?? [];
   const columns = page?.columns ?? [];
@@ -107,6 +110,11 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   );
   const [dragColIdx, setDragColIdx] = useState<number | null>(null);
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
+  const [dragGhost, setDragGhost] = useState<{
+    colName: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const [copiedCell, setCopiedCell] = useState<{
     key: string;
@@ -357,24 +365,100 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
     });
   };
 
-  const handleDropOnCol = (targetOrigIdx: number) => {
-    if (dragColIdx === null || dragColIdx === targetOrigIdx) {
+  const startColDrag = (
+    origIdx: number,
+    colName: string,
+    e: React.MouseEvent
+  ) => {
+    if (e.button !== 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let latestTarget: number | null = null;
+
+    const findTargetCol = (clientX: number): number | null => {
+      let closestIdx: number | null = null;
+      let closestDist = Number.POSITIVE_INFINITY;
+      for (const idx of effectiveOrder) {
+        const el = headerCellRefs.current[idx];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientX >= rect.left && clientX <= rect.right) {
+          return idx;
+        }
+        const dist = Math.min(
+          Math.abs(clientX - rect.left),
+          Math.abs(clientX - rect.right)
+        );
+        if (dist < closestDist) {
+          closestDist = dist;
+          closestIdx = idx;
+        }
+      }
+      return closestIdx;
+    };
+
+    const onMove = (mv: MouseEvent) => {
+      if (!active) {
+        if (Math.hypot(mv.clientX - startX, mv.clientY - startY) < 5) return;
+        active = true;
+        justDraggedRef.current = true;
+        setDragColIdx(origIdx);
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+      }
+
+      setDragGhost({ colName, x: mv.clientX, y: mv.clientY });
+
+      const scroller = scrollRef.current;
+      if (scroller && scroller.scrollWidth > scroller.clientWidth) {
+        const rect = scroller.getBoundingClientRect();
+        if (mv.clientX < rect.left + 44) {
+          scroller.scrollLeft -= 18;
+        } else if (mv.clientX > rect.right - 44) {
+          scroller.scrollLeft += 18;
+        }
+      }
+
+      latestTarget = findTargetCol(mv.clientX);
+      setDropTargetIdx(latestTarget);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+
+      if (active && latestTarget !== null && latestTarget !== origIdx) {
+        const target = latestTarget;
+        setColOrder((prev) => {
+          const base =
+            prev.length === columns.length
+              ? [...prev]
+              : columns.map((_, i) => i);
+          const fromPos = base.indexOf(origIdx);
+          const toPos = base.indexOf(target);
+          if (fromPos < 0 || toPos < 0) return base;
+          const [moved] = base.splice(fromPos, 1);
+          base.splice(toPos, 0, moved);
+          return base;
+        });
+      }
+
       setDragColIdx(null);
       setDropTargetIdx(null);
-      return;
-    }
-    setColOrder((prev) => {
-      const base =
-        prev.length === columns.length ? [...prev] : columns.map((_, i) => i);
-      const fromPos = base.indexOf(dragColIdx);
-      const toPos = base.indexOf(targetOrigIdx);
-      if (fromPos < 0 || toPos < 0) return base;
-      const [moved] = base.splice(fromPos, 1);
-      base.splice(toPos, 0, moved);
-      return base;
-    });
-    setDragColIdx(null);
-    setDropTargetIdx(null);
+      setDragGhost(null);
+
+      if (active) {
+        window.setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   };
 
   const openColumnFilter = (colName: string, e: React.MouseEvent) => {
@@ -710,30 +794,15 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                 return (
                   <div
                     key={`${colName}-${origIdx}`}
+                    ref={(el) => {
+                      headerCellRefs.current[origIdx] = el;
+                    }}
                     className="vtable-cell"
-                    draggable
-                    onDragStart={(e) => {
-                      setDragColIdx(origIdx);
-                      e.dataTransfer.effectAllowed = "move";
-                      e.dataTransfer.setData("text/plain", String(origIdx));
+                    onMouseDown={(e) => startColDrag(origIdx, colName, e)}
+                    onClick={() => {
+                      if (justDraggedRef.current) return;
+                      handleCopyText(colName, hdrKey);
                     }}
-                    onDragOver={(e) => {
-                      if (dragColIdx === null) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      if (dropTargetIdx !== origIdx) {
-                        setDropTargetIdx(origIdx);
-                      }
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      handleDropOnCol(origIdx);
-                    }}
-                    onDragEnd={() => {
-                      setDragColIdx(null);
-                      setDropTargetIdx(null);
-                    }}
-                    onClick={() => handleCopyText(colName, hdrKey)}
                     title={`${colName} (drag to reorder · click to copy)`}
                     style={{
                       flex: `0 0 ${w}px`,
@@ -760,6 +829,10 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                       transition: "background 0.2s ease",
                     }}
                   >
+                    <GripVertical
+                      size={12}
+                      style={{ opacity: 0.45, flexShrink: 0 }}
+                    />
                     <span
                       style={{
                         display: "block",
@@ -776,7 +849,6 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                     {onSortChange && (
                       <button
                         type="button"
-                        draggable={false}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={cycleSort}
                         title={
@@ -814,7 +886,6 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                     {onFiltersChange && (
                       <button
                         type="button"
-                        draggable={false}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => openColumnFilter(colName, e)}
                         title={
@@ -843,7 +914,6 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                     )}
 
                     <div
-                      draggable={false}
                       onMouseDown={(e) => startResize(origIdx, e)}
                       onDoubleClick={(e) => resetColumnWidth(origIdx, e)}
                       onClick={(e) => e.stopPropagation()}
@@ -1194,6 +1264,43 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
               Apply Filter
             </button>
           </div>
+        </div>
+      )}
+
+      {dragGhost && (
+        <div
+          className="row-flex mono"
+          style={{
+            position: "fixed",
+            left: dragGhost.x + 12,
+            top: dragGhost.y - 16,
+            pointerEvents: "none",
+            zIndex: 2500,
+            gap: 6,
+            padding: "5px 10px",
+            fontSize: 12,
+            fontWeight: 600,
+            color: "#e2e8f0",
+            background: "#0f172a",
+            border: "1px solid #38bdf8",
+            borderRadius: 8,
+            boxShadow: "0 10px 28px rgba(0, 0, 0, 0.55)",
+            maxWidth: 260,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          <GripVertical size={12} color="#38bdf8" style={{ flexShrink: 0 }} />
+          <span
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {dragGhost.colName}
+          </span>
         </div>
       )}
     </div>

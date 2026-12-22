@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BarChart3,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Filter,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -19,6 +23,25 @@ import {
   PivotFilterSpec,
   PivotMetricSpec,
 } from "../types";
+
+type PivotNumericOp = ">=" | ">" | "<=" | "<" | "=" | "!=";
+
+interface PivotResultFilter {
+  colKey: string;
+  colLabel: string;
+  kind: "text" | "number";
+  textContains?: string;
+  selectedValues?: string[];
+  numOp?: PivotNumericOp;
+  numVal?: string;
+}
+
+interface PivotResultSort {
+  colKey: string;
+  colLabel: string;
+  kind: "text" | "number";
+  desc: boolean;
+}
 
 interface ResultPivotViewProps {
   resultId: string | null;
@@ -104,6 +127,47 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copyMsg, setCopyMsg] = useState<string | null>(null);
 
+  // In-header Pivot Table result filtering & sorting state
+  const [pivotFilters, setPivotFilters] = useState<PivotResultFilter[]>([]);
+  const [pivotSort, setPivotSort] = useState<PivotResultSort | null>(null);
+  const [pivotFilterPopover, setPivotFilterPopover] = useState<{
+    colKey: string;
+    colLabel: string;
+    kind: "text" | "number";
+    top: number;
+    left: number;
+  } | null>(null);
+  const [draftPivotText, setDraftPivotText] = useState<string>("");
+  const [draftPivotSelected, setDraftPivotSelected] = useState<string[]>([]);
+  const [draftPivotNumOp, setDraftPivotNumOp] = useState<PivotNumericOp>(">=");
+  const [draftPivotNumVal, setDraftPivotNumVal] = useState<string>("");
+  const pivotPopoverRef = useRef<HTMLDivElement | null>(null);
+  const pivotFilterInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!pivotFilterPopover) return;
+    const timer = window.setTimeout(
+      () => pivotFilterInputRef.current?.focus(),
+      0
+    );
+    const onMouseDown = (e: MouseEvent) => {
+      if (pivotPopoverRef.current?.contains(e.target as Node)) return;
+      setPivotFilterPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPivotFilterPopover(null);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [pivotFilterPopover]);
+
   // Sync selections when switching to a different CSV or join result
   useEffect(() => {
     if (columns.length === 0) return;
@@ -169,6 +233,9 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
       setHiddenSeries(new Set());
       setZoomRange(null);
       setDragSelection(null);
+      setPivotFilters([]);
+      setPivotSort(null);
+      setPivotFilterPopover(null);
     } catch (err) {
       setError(String(err));
       setData(null);
@@ -280,6 +347,206 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
 
   const showRowTotalCol = Boolean(data && data.metric_labels.length === 1);
 
+  const getPivotCellRaw = (rIdx: number, colKey: string): string | number => {
+    if (!data) return "";
+    if (colKey.startsWith("row:")) {
+      const idx = Number(colKey.slice(4));
+      return data.row_tuples[rIdx]?.[idx] ?? data.row_labels[rIdx] ?? "";
+    }
+    if (colKey.startsWith("series:")) {
+      const sIdx = Number(colKey.slice(7));
+      return data.matrix[rIdx]?.[sIdx] ?? 0;
+    }
+    if (colKey === "total") {
+      return visibleSeriesIndices.reduce(
+        (sum, sIdx) => sum + (data.matrix[rIdx]?.[sIdx] ?? 0),
+        0
+      );
+    }
+    return "";
+  };
+
+  const matchesPivotFilter = (rIdx: number, f: PivotResultFilter): boolean => {
+    if (f.kind === "text") {
+      const cell = String(getPivotCellRaw(rIdx, f.colKey));
+      if (f.selectedValues && f.selectedValues.length > 0) {
+        return f.selectedValues.includes(cell);
+      }
+      if (f.textContains?.trim()) {
+        return cell.toLowerCase().includes(f.textContains.trim().toLowerCase());
+      }
+      return true;
+    }
+    if (f.numVal === undefined || f.numVal.trim() === "") return true;
+    const target = Number(f.numVal);
+    if (!Number.isFinite(target)) return true;
+    const val = Number(getPivotCellRaw(rIdx, f.colKey));
+    switch (f.numOp ?? ">=") {
+      case ">=":
+        return val >= target;
+      case ">":
+        return val > target;
+      case "<=":
+        return val <= target;
+      case "<":
+        return val < target;
+      case "=":
+        return val === target;
+      case "!=":
+        return val !== target;
+    }
+  };
+
+  const filteredSortedRowIndices = useMemo(() => {
+    if (!data) return [];
+    let indices = data.row_labels.map((_, i) => i);
+    if (pivotFilters.length > 0) {
+      indices = indices.filter((rIdx) =>
+        pivotFilters.every((f) => matchesPivotFilter(rIdx, f))
+      );
+    }
+    if (pivotSort) {
+      const { colKey, kind, desc } = pivotSort;
+      indices = [...indices].sort((a, b) => {
+        const av = getPivotCellRaw(a, colKey);
+        const bv = getPivotCellRaw(b, colKey);
+        const cmp =
+          kind === "number"
+            ? Number(av) - Number(bv)
+            : String(av).localeCompare(String(bv), undefined, {
+                numeric: true,
+                sensitivity: "base",
+              });
+        return desc ? -cmp : cmp;
+      });
+    }
+    return indices;
+  }, [data, pivotFilters, pivotSort, visibleSeriesIndices]);
+
+  // Reset X-axis zoom whenever result filters or sort change
+  useEffect(() => {
+    setZoomRange(null);
+  }, [pivotFilters, pivotSort]);
+
+  const popoverDistinctValues = useMemo(() => {
+    if (!data || !pivotFilterPopover || pivotFilterPopover.kind !== "text") {
+      return [];
+    }
+    const { colKey } = pivotFilterPopover;
+    const otherFilters = pivotFilters.filter((f) => f.colKey !== colKey);
+    const counts = new Map<string, number>();
+    for (let rIdx = 0; rIdx < data.row_labels.length; rIdx++) {
+      if (!otherFilters.every((f) => matchesPivotFilter(rIdx, f))) continue;
+      const val = String(getPivotCellRaw(rIdx, colKey));
+      counts.set(val, (counts.get(val) ?? 0) + 1);
+    }
+    const q = draftPivotText.trim().toLowerCase();
+    return Array.from(counts.entries())
+      .filter(([val]) => !q || val.toLowerCase().includes(q))
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }, [data, pivotFilterPopover, pivotFilters, draftPivotText, visibleSeriesIndices]);
+
+  const openPivotFilterPopover = (
+    colKey: string,
+    colLabel: string,
+    kind: "text" | "number",
+    e: React.MouseEvent
+  ) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const popoverWidth = 286;
+    const popoverEstHeight = kind === "text" ? 330 : 210;
+    const left = Math.max(
+      12,
+      Math.min(rect.left, window.innerWidth - popoverWidth - 12)
+    );
+    const top = Math.max(
+      12,
+      Math.min(rect.bottom + 6, window.innerHeight - popoverEstHeight - 12)
+    );
+    const existing = pivotFilters.find((f) => f.colKey === colKey);
+    if (existing) {
+      setDraftPivotText(existing.textContains ?? "");
+      setDraftPivotSelected(
+        existing.selectedValues ? [...existing.selectedValues] : []
+      );
+      setDraftPivotNumOp(existing.numOp ?? ">=");
+      setDraftPivotNumVal(existing.numVal ?? "");
+    } else {
+      setDraftPivotText("");
+      setDraftPivotSelected([]);
+      setDraftPivotNumOp(">=");
+      setDraftPivotNumVal("");
+    }
+    setPivotFilterPopover({ colKey, colLabel, kind, top, left });
+  };
+
+  const applyPivotFilter = () => {
+    if (!pivotFilterPopover) return;
+    const { colKey, colLabel, kind } = pivotFilterPopover;
+    const rest = pivotFilters.filter((f) => f.colKey !== colKey);
+    if (kind === "text") {
+      if (draftPivotSelected.length > 0) {
+        setPivotFilters([
+          ...rest,
+          { colKey, colLabel, kind, selectedValues: draftPivotSelected },
+        ]);
+      } else if (draftPivotText.trim()) {
+        setPivotFilters([
+          ...rest,
+          { colKey, colLabel, kind, textContains: draftPivotText.trim() },
+        ]);
+      } else {
+        setPivotFilters(rest);
+      }
+    } else {
+      const trimmed = draftPivotNumVal.trim();
+      if (trimmed !== "" && Number.isFinite(Number(trimmed))) {
+        setPivotFilters([
+          ...rest,
+          { colKey, colLabel, kind, numOp: draftPivotNumOp, numVal: trimmed },
+        ]);
+      } else {
+        setPivotFilters(rest);
+      }
+    }
+    setPivotFilterPopover(null);
+  };
+
+  const clearPivotFilter = (colKey?: string) => {
+    const target = colKey ?? pivotFilterPopover?.colKey;
+    if (!target) return;
+    setPivotFilters((prev) => prev.filter((f) => f.colKey !== target));
+    setPivotFilterPopover(null);
+  };
+
+  const cyclePivotSort = (
+    colKey: string,
+    colLabel: string,
+    kind: "text" | "number",
+    e: React.MouseEvent
+  ) => {
+    e.stopPropagation();
+    if (!pivotSort || pivotSort.colKey !== colKey) {
+      setPivotSort({ colKey, colLabel, kind, desc: kind === "number" });
+    } else if (pivotSort.desc === (kind === "number")) {
+      setPivotSort({ colKey, colLabel, kind, desc: !pivotSort.desc });
+    } else {
+      setPivotSort(null);
+    }
+  };
+
+  const formatPivotFilterLabel = (f: PivotResultFilter): string => {
+    if (f.kind === "number") {
+      return `${f.numOp ?? ">="} ${f.numVal}`;
+    }
+    if (f.selectedValues && f.selectedValues.length > 0) {
+      return `${f.selectedValues.length} selected`;
+    }
+    return `contains "${f.textContains ?? ""}"`;
+  };
+
   const handleCopyPivotCsv = async () => {
     if (!data) return;
     const esc = (s: string) =>
@@ -292,7 +559,7 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
       ...(showRowTotalCol ? ["Total"] : []),
     ].join(",");
 
-    const lines = data.row_labels.map((_, rIdx) => {
+    const lines = filteredSortedRowIndices.map((rIdx) => {
       const rCells = (data.row_tuples[rIdx] ?? [data.row_labels[rIdx]]).map(esc);
       const vals = visibleSeriesIndices.map((sIdx) => data.matrix[rIdx][sIdx]);
       const rowTotal = vals.reduce((a, b) => a + b, 0);
@@ -304,7 +571,10 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
     });
 
     const colTotals = visibleSeriesIndices.map((sIdx) =>
-      data.row_labels.reduce((sum, _, rIdx) => sum + data.matrix[rIdx][sIdx], 0)
+      filteredSortedRowIndices.reduce(
+        (sum, rIdx) => sum + data.matrix[rIdx][sIdx],
+        0
+      )
     );
     const grand = colTotals.reduce((a, b) => a + b, 0);
     const grandLead = [
@@ -337,8 +607,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
     );
   }
 
-  // Compute zoomed X-axis slice
-  const totalChartRows = data?.row_labels.length ?? 0;
+  // Compute zoomed X-axis slice over filtered & sorted rows
+  const totalChartRows = filteredSortedRowIndices.length;
   const clampedStart =
     zoomRange && totalChartRows > 0
       ? Math.max(0, Math.min(zoomRange[0], totalChartRows - 1))
@@ -347,12 +617,10 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
     zoomRange && totalChartRows > 0
       ? Math.max(clampedStart, Math.min(zoomRange[1], totalChartRows - 1))
       : Math.max(0, totalChartRows - 1);
-  const visibleRowIndices: number[] = [];
-  if (totalChartRows > 0) {
-    for (let r = clampedStart; r <= clampedEnd; r++) {
-      visibleRowIndices.push(r);
-    }
-  }
+  const visibleRowIndices =
+    totalChartRows > 0
+      ? filteredSortedRowIndices.slice(clampedStart, clampedEnd + 1)
+      : [];
   const isZoomed =
     totalChartRows > 0 &&
     (clampedStart > 0 || clampedEnd < totalChartRows - 1);
@@ -504,8 +772,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
       localStart,
       Math.min(count - 1, Math.ceil(frac1 * count) - 1)
     );
-    const absStart = visibleRowIndices[localStart];
-    const absEnd = visibleRowIndices[Math.max(localStart, localEnd)];
+    const absStart = clampedStart + localStart;
+    const absEnd = clampedStart + Math.max(localStart, localEnd);
     if (absEnd >= absStart) {
       setZoomRange([absStart, absEnd]);
     }
@@ -1647,14 +1915,106 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                 borderBottom: "1px solid var(--border)",
                 fontSize: 12,
                 fontWeight: 600,
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
               }}
             >
-              <Table2 size={14} color="#38bdf8" />
-              Pivot Table ({data.row_columns.join(" + ")}
-              {data.series_columns.length > 0
-                ? ` × ${data.series_columns.join(" + ")}`
-                : ""}
-              ) — {data.metric_labels.join(", ")}
+              <div className="row-flex" style={{ gap: 8, flexWrap: "wrap" }}>
+                <Table2 size={14} color="#38bdf8" />
+                <span>
+                  Pivot Table ({data.row_columns.join(" + ")}
+                  {data.series_columns.length > 0
+                    ? ` × ${data.series_columns.join(" + ")}`
+                    : ""}
+                  ) — {data.metric_labels.join(", ")}
+                </span>
+                {pivotFilters.length > 0 && (
+                  <span className="muted" style={{ fontWeight: 400, fontSize: 11.5 }}>
+                    (Showing{" "}
+                    <strong>{filteredSortedRowIndices.length.toLocaleString()}</strong>{" "}
+                    of <strong>{data.row_labels.length.toLocaleString()}</strong> rows)
+                  </span>
+                )}
+              </div>
+
+              <div className="row-flex" style={{ gap: 6, flexWrap: "wrap" }}>
+                {pivotSort && (
+                  <span
+                    className="badge row-flex"
+                    style={{
+                      gap: 5,
+                      fontSize: 11,
+                      fontWeight: 500,
+                      border: "1px solid rgba(56, 189, 248, 0.45)",
+                      background: "rgba(56, 189, 248, 0.14)",
+                      color: "#38bdf8",
+                    }}
+                  >
+                    {pivotSort.desc ? (
+                      <ArrowDown size={11} />
+                    ) : (
+                      <ArrowUp size={11} />
+                    )}
+                    <span>Sort:</span>
+                    <span className="mono">{pivotSort.colLabel}</span>
+                    <span>{pivotSort.desc ? "↓" : "↑"}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPivotSort(null)}
+                      title={`Clear sort on ${pivotSort.colLabel}`}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "inherit",
+                        cursor: "pointer",
+                        padding: 0,
+                        display: "inline-flex",
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                )}
+
+                {pivotFilters.map((f) => (
+                  <span
+                    key={f.colKey}
+                    className="badge badge-warn row-flex"
+                    style={{ gap: 5, fontSize: 11, fontWeight: 500 }}
+                  >
+                    <Filter size={11} />
+                    <span className="mono">{f.colLabel}</span>
+                    <span>{formatPivotFilterLabel(f)}</span>
+                    <button
+                      type="button"
+                      onClick={() => clearPivotFilter(f.colKey)}
+                      title={`Clear filter on ${f.colLabel}`}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "inherit",
+                        cursor: "pointer",
+                        padding: 0,
+                        display: "inline-flex",
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))}
+
+                {pivotFilters.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ fontSize: 11, padding: "2px 8px" }}
+                    onClick={() => setPivotFilters([])}
+                  >
+                    Clear Filters
+                  </button>
+                )}
+              </div>
             </div>
             <div style={{ overflowX: "auto", maxHeight: 360, overflowY: "auto" }}>
               <table
@@ -1672,96 +2032,385 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                       borderBottom: "1px solid var(--border)",
                       position: "sticky",
                       top: 0,
+                      zIndex: 2,
                     }}
                   >
-                    {data.row_columns.map((rc) => (
-                      <th
-                        key={rc}
-                        style={{
-                          textAlign: "left",
-                          padding: "7px 10px",
-                          borderRight: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        {rc}
-                      </th>
-                    ))}
-                    {visibleSeriesIndices.map((sIdx) => (
-                      <th
-                        key={sIdx}
-                        style={{
-                          textAlign: "right",
-                          padding: "7px 10px",
-                          borderRight: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        {data.series_labels[sIdx]}
-                      </th>
-                    ))}
-                    {showRowTotalCol && (
-                      <th style={{ textAlign: "right", padding: "7px 10px" }}>
-                        Total
-                      </th>
-                    )}
+                    {data.row_columns.map((rc, rcIdx) => {
+                      const colKey = `row:${rcIdx}`;
+                      const isFiltered = pivotFilters.some(
+                        (f) => f.colKey === colKey
+                      );
+                      const isSorted = pivotSort?.colKey === colKey;
+                      const isDesc = isSorted && Boolean(pivotSort?.desc);
+                      return (
+                        <th
+                          key={colKey}
+                          style={{
+                            textAlign: "left",
+                            padding: "7px 10px",
+                            borderRight: "1px solid var(--border-subtle)",
+                            background:
+                              isFiltered || isSorted
+                                ? "rgba(56, 189, 248, 0.14)"
+                                : "var(--surface-alt)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <div
+                            className="row-flex"
+                            style={{
+                              justifyContent: "space-between",
+                              gap: 4,
+                            }}
+                          >
+                            <span>{rc}</span>
+                            <span className="row-flex" style={{ gap: 2 }}>
+                              <button
+                                type="button"
+                                onClick={(e) =>
+                                  cyclePivotSort(colKey, rc, "text", e)
+                                }
+                                title={
+                                  !isSorted
+                                    ? `Sort ${rc} ascending`
+                                    : !isDesc
+                                      ? `Sorted ${rc} ascending (click for descending)`
+                                      : `Sorted ${rc} descending (click to clear sort)`
+                                }
+                                style={{
+                                  background: isSorted
+                                    ? "rgba(56, 189, 248, 0.25)"
+                                    : "transparent",
+                                  border: "none",
+                                  borderRadius: 4,
+                                  color: isSorted
+                                    ? "#38bdf8"
+                                    : "var(--text-muted)",
+                                  cursor: "pointer",
+                                  padding: "2px 3px",
+                                  display: "inline-flex",
+                                  opacity: isSorted ? 1 : 0.65,
+                                }}
+                              >
+                                {!isSorted ? (
+                                  <ArrowUpDown size={11} />
+                                ) : isDesc ? (
+                                  <ArrowDown size={11} />
+                                ) : (
+                                  <ArrowUp size={11} />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) =>
+                                  openPivotFilterPopover(colKey, rc, "text", e)
+                                }
+                                title={
+                                  isFiltered
+                                    ? `Filtered on ${rc} (click to edit)`
+                                    : `Filter ${rc}`
+                                }
+                                style={{
+                                  background: isFiltered
+                                    ? "rgba(56, 189, 248, 0.25)"
+                                    : "transparent",
+                                  border: "none",
+                                  borderRadius: 4,
+                                  color: isFiltered
+                                    ? "#38bdf8"
+                                    : "var(--text-muted)",
+                                  cursor: "pointer",
+                                  padding: "2px 3px",
+                                  display: "inline-flex",
+                                  opacity: isFiltered ? 1 : 0.65,
+                                }}
+                              >
+                                <Filter size={11} />
+                              </button>
+                            </span>
+                          </div>
+                        </th>
+                      );
+                    })}
+                    {visibleSeriesIndices.map((sIdx) => {
+                      const colKey = `series:${sIdx}`;
+                      const label = data.series_labels[sIdx];
+                      const isFiltered = pivotFilters.some(
+                        (f) => f.colKey === colKey
+                      );
+                      const isSorted = pivotSort?.colKey === colKey;
+                      const isDesc = isSorted && Boolean(pivotSort?.desc);
+                      return (
+                        <th
+                          key={colKey}
+                          style={{
+                            textAlign: "right",
+                            padding: "7px 10px",
+                            borderRight: "1px solid var(--border-subtle)",
+                            background:
+                              isFiltered || isSorted
+                                ? "rgba(56, 189, 248, 0.14)"
+                                : "var(--surface-alt)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <div
+                            className="row-flex"
+                            style={{
+                              justifyContent: "flex-end",
+                              gap: 4,
+                            }}
+                          >
+                            <span>{label}</span>
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                cyclePivotSort(colKey, label, "number", e)
+                              }
+                              title={
+                                !isSorted
+                                  ? `Sort ${label} descending`
+                                  : isDesc
+                                    ? `Sorted ${label} descending (click for ascending)`
+                                    : `Sorted ${label} ascending (click to clear sort)`
+                              }
+                              style={{
+                                background: isSorted
+                                  ? "rgba(56, 189, 248, 0.25)"
+                                  : "transparent",
+                                border: "none",
+                                borderRadius: 4,
+                                color: isSorted
+                                  ? "#38bdf8"
+                                  : "var(--text-muted)",
+                                cursor: "pointer",
+                                padding: "2px 3px",
+                                display: "inline-flex",
+                                opacity: isSorted ? 1 : 0.65,
+                              }}
+                            >
+                              {!isSorted ? (
+                                <ArrowUpDown size={11} />
+                              ) : isDesc ? (
+                                <ArrowDown size={11} />
+                              ) : (
+                                <ArrowUp size={11} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                openPivotFilterPopover(
+                                  colKey,
+                                  label,
+                                  "number",
+                                  e
+                                )
+                              }
+                              title={
+                                isFiltered
+                                  ? `Filtered on ${label} (click to edit)`
+                                  : `Filter ${label}`
+                              }
+                              style={{
+                                background: isFiltered
+                                  ? "rgba(56, 189, 248, 0.25)"
+                                  : "transparent",
+                                border: "none",
+                                borderRadius: 4,
+                                color: isFiltered
+                                  ? "#38bdf8"
+                                  : "var(--text-muted)",
+                                cursor: "pointer",
+                                padding: "2px 3px",
+                                display: "inline-flex",
+                                opacity: isFiltered ? 1 : 0.65,
+                              }}
+                            >
+                              <Filter size={11} />
+                            </button>
+                          </div>
+                        </th>
+                      );
+                    })}
+                    {showRowTotalCol && (() => {
+                      const colKey = "total";
+                      const isFiltered = pivotFilters.some(
+                        (f) => f.colKey === colKey
+                      );
+                      const isSorted = pivotSort?.colKey === colKey;
+                      const isDesc = isSorted && Boolean(pivotSort?.desc);
+                      return (
+                        <th
+                          style={{
+                            textAlign: "right",
+                            padding: "7px 10px",
+                            background:
+                              isFiltered || isSorted
+                                ? "rgba(56, 189, 248, 0.14)"
+                                : "var(--surface-alt)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <div
+                            className="row-flex"
+                            style={{
+                              justifyContent: "flex-end",
+                              gap: 4,
+                            }}
+                          >
+                            <span>Total</span>
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                cyclePivotSort(colKey, "Total", "number", e)
+                              }
+                              title={
+                                !isSorted
+                                  ? "Sort Total descending"
+                                  : isDesc
+                                    ? "Sorted Total descending (click for ascending)"
+                                    : "Sorted Total ascending (click to clear sort)"
+                              }
+                              style={{
+                                background: isSorted
+                                  ? "rgba(56, 189, 248, 0.25)"
+                                  : "transparent",
+                                border: "none",
+                                borderRadius: 4,
+                                color: isSorted
+                                  ? "#38bdf8"
+                                  : "var(--text-muted)",
+                                cursor: "pointer",
+                                padding: "2px 3px",
+                                display: "inline-flex",
+                                opacity: isSorted ? 1 : 0.65,
+                              }}
+                            >
+                              {!isSorted ? (
+                                <ArrowUpDown size={11} />
+                              ) : isDesc ? (
+                                <ArrowDown size={11} />
+                              ) : (
+                                <ArrowUp size={11} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                openPivotFilterPopover(
+                                  colKey,
+                                  "Total",
+                                  "number",
+                                  e
+                                )
+                              }
+                              title={
+                                isFiltered
+                                  ? "Filtered on Total (click to edit)"
+                                  : "Filter Total"
+                              }
+                              style={{
+                                background: isFiltered
+                                  ? "rgba(56, 189, 248, 0.25)"
+                                  : "transparent",
+                                border: "none",
+                                borderRadius: 4,
+                                color: isFiltered
+                                  ? "#38bdf8"
+                                  : "var(--text-muted)",
+                                cursor: "pointer",
+                                padding: "2px 3px",
+                                display: "inline-flex",
+                                opacity: isFiltered ? 1 : 0.65,
+                              }}
+                            >
+                              <Filter size={11} />
+                            </button>
+                          </div>
+                        </th>
+                      );
+                    })()}
                   </tr>
                 </thead>
                 <tbody>
-                  {data.row_labels.map((rLbl, rIdx) => {
-                    const rTuple = data.row_tuples[rIdx] ?? [rLbl];
-                    const visRowTotal = visibleSeriesIndices.reduce(
-                      (sum, sIdx) => sum + (data.matrix[rIdx][sIdx] ?? 0),
-                      0
-                    );
-                    return (
-                      <tr
-                        key={rLbl}
+                  {filteredSortedRowIndices.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={
+                          data.row_columns.length +
+                          visibleSeriesIndices.length +
+                          (showRowTotalCol ? 1 : 0)
+                        }
+                        className="muted"
                         style={{
-                          borderBottom: "1px solid var(--border-subtle)",
-                          background:
-                            rIdx % 2 === 1
-                              ? "rgba(30, 41, 59, 0.35)"
-                              : undefined,
+                          padding: "18px 12px",
+                          textAlign: "center",
+                          fontFamily: "var(--font-sans, inherit)",
                         }}
                       >
-                        {rTuple.map((cellVal, cIdx) => (
-                          <td
-                            key={cIdx}
-                            style={{
-                              padding: "6px 10px",
-                              borderRight: "1px solid var(--border-subtle)",
-                              fontWeight: cIdx === 0 ? 600 : 400,
-                            }}
-                          >
-                            {cellVal}
-                          </td>
-                        ))}
-                        {visibleSeriesIndices.map((sIdx) => (
-                          <td
-                            key={sIdx}
-                            style={{
-                              textAlign: "right",
-                              padding: "6px 10px",
-                              borderRight: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            {formatNum(data.matrix[rIdx][sIdx] ?? 0)}
-                          </td>
-                        ))}
-                        {showRowTotalCol && (
-                          <td
-                            style={{
-                              textAlign: "right",
-                              padding: "6px 10px",
-                              fontWeight: 700,
-                              color: "var(--accent)",
-                            }}
-                          >
-                            {formatNum(visRowTotal)}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
+                        No pivot rows match the active filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredSortedRowIndices.map((rIdx, visIdx) => {
+                      const rLbl = data.row_labels[rIdx];
+                      const rTuple = data.row_tuples[rIdx] ?? [rLbl];
+                      const visRowTotal = visibleSeriesIndices.reduce(
+                        (sum, sIdx) => sum + (data.matrix[rIdx][sIdx] ?? 0),
+                        0
+                      );
+                      return (
+                        <tr
+                          key={rLbl}
+                          style={{
+                            borderBottom: "1px solid var(--border-subtle)",
+                            background:
+                              visIdx % 2 === 1
+                                ? "rgba(30, 41, 59, 0.35)"
+                                : undefined,
+                          }}
+                        >
+                          {rTuple.map((cellVal, cIdx) => (
+                            <td
+                              key={cIdx}
+                              style={{
+                                padding: "6px 10px",
+                                borderRight: "1px solid var(--border-subtle)",
+                                fontWeight: cIdx === 0 ? 600 : 400,
+                              }}
+                            >
+                              {cellVal}
+                            </td>
+                          ))}
+                          {visibleSeriesIndices.map((sIdx) => (
+                            <td
+                              key={sIdx}
+                              style={{
+                                textAlign: "right",
+                                padding: "6px 10px",
+                                borderRight: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              {formatNum(data.matrix[rIdx][sIdx] ?? 0)}
+                            </td>
+                          ))}
+                          {showRowTotalCol && (
+                            <td
+                              style={{
+                                textAlign: "right",
+                                padding: "6px 10px",
+                                fontWeight: 700,
+                                color: "var(--accent)",
+                              }}
+                            >
+                              {formatNum(visRowTotal)}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
                 <tfoot>
                   <tr
@@ -1781,8 +2430,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                       Grand Total
                     </td>
                     {visibleSeriesIndices.map((sIdx) => {
-                      const colSum = data.row_labels.reduce(
-                        (sum, _, rIdx) => sum + (data.matrix[rIdx][sIdx] ?? 0),
+                      const colSum = filteredSortedRowIndices.reduce(
+                        (sum, rIdx) => sum + (data.matrix[rIdx][sIdx] ?? 0),
                         0
                       );
                       return (
@@ -1810,8 +2459,8 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
                           visibleSeriesIndices.reduce(
                             (grand, sIdx) =>
                               grand +
-                              data.row_labels.reduce(
-                                (sum, _, rIdx) =>
+                              filteredSortedRowIndices.reduce(
+                                (sum, rIdx) =>
                                   sum + (data.matrix[rIdx][sIdx] ?? 0),
                                 0
                               ),
@@ -1825,6 +2474,332 @@ export const ResultPivotView: React.FC<ResultPivotViewProps> = ({
               </table>
             </div>
           </div>
+
+          {/* Floating In-Header Pivot Result Filter Popover */}
+          {pivotFilterPopover && (
+            <div
+              ref={pivotPopoverRef}
+              style={{
+                position: "fixed",
+                top: pivotFilterPopover.top,
+                left: pivotFilterPopover.left,
+                width: 286,
+                zIndex: 2000,
+                background: "#0f172a",
+                border: "1px solid var(--accent)",
+                borderRadius: 10,
+                padding: 12,
+                boxShadow: "0 14px 36px rgba(0, 0, 0, 0.65)",
+              }}
+            >
+              <div
+                className="row-flex"
+                style={{
+                  justifyContent: "space-between",
+                  marginBottom: 8,
+                }}
+              >
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: "#38bdf8",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={pivotFilterPopover.colLabel}
+                >
+                  Filter: {pivotFilterPopover.colLabel}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPivotFilterPopover(null)}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "var(--text-muted)",
+                    cursor: "pointer",
+                    padding: 2,
+                    display: "inline-flex",
+                  }}
+                  aria-label="Close filter"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+
+              {pivotFilterPopover.kind === "text" ? (
+                <>
+                  <input
+                    ref={pivotFilterInputRef}
+                    className="input mono"
+                    style={{ width: "100%", marginBottom: 8, fontSize: 12 }}
+                    placeholder="Contains text / search values…"
+                    value={draftPivotText}
+                    onChange={(e) => setDraftPivotText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        applyPivotFilter();
+                      }
+                    }}
+                  />
+
+                  <div
+                    style={{
+                      marginBottom: 10,
+                      border: "1px solid var(--border-subtle)",
+                      borderRadius: 6,
+                      background: "rgba(15, 23, 42, 0.55)",
+                      padding: 6,
+                    }}
+                  >
+                    <div
+                      className="row-flex"
+                      style={{
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                        fontSize: 11,
+                      }}
+                    >
+                      <span className="muted">
+                        Values ({popoverDistinctValues.length})
+                        {draftPivotSelected.length > 0 &&
+                          ` · ${draftPivotSelected.length} checked`}
+                      </span>
+                      <div className="row-flex" style={{ gap: 6 }}>
+                        {popoverDistinctValues.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const shown = popoverDistinctValues.map(
+                                (v) => v.value
+                              );
+                              setDraftPivotSelected((prev) =>
+                                Array.from(new Set([...prev, ...shown]))
+                              );
+                            }}
+                            style={{
+                              background: "none",
+                              border: "none",
+                              color: "#38bdf8",
+                              cursor: "pointer",
+                              fontSize: 11,
+                              padding: 0,
+                            }}
+                          >
+                            Select shown
+                          </button>
+                        )}
+                        {draftPivotSelected.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setDraftPivotSelected([])}
+                            style={{
+                              background: "none",
+                              border: "none",
+                              color: "var(--text-muted)",
+                              cursor: "pointer",
+                              fontSize: 11,
+                              padding: 0,
+                            }}
+                          >
+                            None
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {popoverDistinctValues.length === 0 ? (
+                      <div
+                        className="muted"
+                        style={{
+                          fontSize: 11,
+                          padding: "10px 4px",
+                          textAlign: "center",
+                        }}
+                      >
+                        No matching values
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          maxHeight: 168,
+                          overflowY: "auto",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                        }}
+                      >
+                        {popoverDistinctValues.map((entry) => {
+                          const checked = draftPivotSelected.includes(
+                            entry.value
+                          );
+                          const displayLabel =
+                            entry.value === "" ? "(blank)" : entry.value;
+                          return (
+                            <label
+                              key={
+                                entry.value === "" ? "__BLANK__" : entry.value
+                              }
+                              className="row-flex"
+                              style={{
+                                justifyContent: "space-between",
+                                gap: 6,
+                                fontSize: 11.5,
+                                padding: "3px 4px",
+                                borderRadius: 4,
+                                cursor: "pointer",
+                                background: checked
+                                  ? "rgba(56, 189, 248, 0.16)"
+                                  : "transparent",
+                              }}
+                            >
+                              <span
+                                className="row-flex"
+                                style={{ gap: 6, minWidth: 0, flex: 1 }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setDraftPivotSelected((prev) =>
+                                      prev.includes(entry.value)
+                                        ? prev.filter((v) => v !== entry.value)
+                                        : [...prev, entry.value]
+                                    )
+                                  }
+                                />
+                                <span
+                                  className={`mono ${entry.value === "" ? "muted" : ""}`}
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={displayLabel}
+                                >
+                                  {displayLabel}
+                                </span>
+                              </span>
+                              <span
+                                className="muted mono"
+                                style={{ fontSize: 10.5, flexShrink: 0 }}
+                              >
+                                {entry.count.toLocaleString()}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div
+                    className="row-flex"
+                    style={{ gap: 6, marginBottom: 8 }}
+                  >
+                    <select
+                      className="select mono"
+                      style={{ width: 68, fontSize: 12 }}
+                      value={draftPivotNumOp}
+                      onChange={(e) =>
+                        setDraftPivotNumOp(e.target.value as PivotNumericOp)
+                      }
+                    >
+                      <option value=">=">&gt;=</option>
+                      <option value=">">&gt;</option>
+                      <option value="<=">&lt;=</option>
+                      <option value="<">&lt;</option>
+                      <option value="=">=</option>
+                      <option value="!=">!=</option>
+                    </select>
+                    <input
+                      ref={pivotFilterInputRef}
+                      type="number"
+                      step="any"
+                      className="input mono"
+                      style={{ flex: 1, fontSize: 12 }}
+                      placeholder="Value (e.g. 10)"
+                      value={draftPivotNumVal}
+                      onChange={(e) => setDraftPivotNumVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          applyPivotFilter();
+                        }
+                      }}
+                    />
+                  </div>
+                  <div
+                    className="row-flex"
+                    style={{ gap: 6, marginBottom: 10 }}
+                  >
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      Quick:
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm mono"
+                      style={{ fontSize: 11, padding: "2px 7px" }}
+                      onClick={() => {
+                        setDraftPivotNumOp(">");
+                        setDraftPivotNumVal("0");
+                      }}
+                    >
+                      &gt; 0
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm mono"
+                      style={{ fontSize: 11, padding: "2px 7px" }}
+                      onClick={() => {
+                        setDraftPivotNumOp("=");
+                        setDraftPivotNumVal("0");
+                      }}
+                    >
+                      = 0
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm mono"
+                      style={{ fontSize: 11, padding: "2px 7px" }}
+                      onClick={() => {
+                        setDraftPivotNumOp("!=");
+                        setDraftPivotNumVal("0");
+                      }}
+                    >
+                      != 0
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <div
+                className="row-flex"
+                style={{ justifyContent: "space-between", gap: 6 }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => clearPivotFilter(pivotFilterPopover.colKey)}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={applyPivotFilter}
+                >
+                  Apply Filter
+                </button>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>
