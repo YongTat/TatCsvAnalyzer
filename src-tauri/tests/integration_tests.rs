@@ -1806,3 +1806,118 @@ fn test_explorer_sql_cross_tab_join() {
     assert_eq!(page.rows[0], vec!["A1", "10", "15"]);
     assert_eq!(page.rows[1], vec!["A3", "30", "25"]);
 }
+
+#[test]
+fn test_csv_late_float_after_1000_integer_rows() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("equipment_availability.csv");
+
+    let mut content = String::from("ID,AVAILABILITY\n");
+    for i in 1..=1200 {
+        content.push_str(&format!("E{i},100\n"));
+    }
+    content.push_str("E1201,86.5\n");
+    fs::write(&csv_path, content).unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    assert_eq!(profile.row_count, 1201);
+
+    let last_page =
+        tat_csv_analyser_lib::engine::get_result_page_impl(&profile.result_id, 1200, 10).unwrap();
+    assert_eq!(last_page.rows.len(), 1);
+    assert_eq!(last_page.rows[0], vec!["E1201", "86.5"]);
+}
+
+#[test]
+fn test_multi_column_filter_and_distinct_values() {
+    let tmp = tempdir().unwrap();
+    let csv_path = tmp.path().join("lots.csv");
+    fs::write(
+        &csv_path,
+        "FAB,PRODUCT,REMARK\nFAB1,AF15,ok\nFAB1,AF20,\nFAB1,MB03,rush\nFAB2,AF15,ok\nFAB2,GY20,\nFAB2,GY24,hold\n",
+    )
+    .unwrap();
+
+    let profile =
+        tat_csv_analyser_lib::engine::inspect_single_csv_impl(csv_path.to_str().unwrap()).unwrap();
+    assert_eq!(profile.row_count, 6);
+
+    // 1. Two simultaneous filters (AND): FAB in ["FAB1"] AND PRODUCT contains "af"
+    let filters = vec![
+        tat_csv_analyser_lib::engine::ColumnFilterSpec {
+            col: "FAB".to_string(),
+            val: String::new(),
+            nulls_only: false,
+            selected_values: vec!["FAB1".to_string()],
+        },
+        tat_csv_analyser_lib::engine::ColumnFilterSpec {
+            col: "PRODUCT".to_string(),
+            val: "af".to_string(),
+            nulls_only: false,
+            selected_values: vec![],
+        },
+    ];
+    let page = tat_csv_analyser_lib::engine::get_multi_filtered_result_page_impl(
+        &profile.result_id,
+        &filters,
+        0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(page.total_rows, 2);
+    assert_eq!(page.rows[0], vec!["FAB1", "AF15", "ok"]);
+    assert_eq!(page.rows[1], vec!["FAB1", "AF20", ""]);
+
+    // 2. Filtering blank/null via selected_values: [""]
+    let blank_filter = vec![tat_csv_analyser_lib::engine::ColumnFilterSpec {
+        col: "REMARK".to_string(),
+        val: String::new(),
+        nulls_only: false,
+        selected_values: vec!["".to_string()],
+    }];
+    let blank_page = tat_csv_analyser_lib::engine::get_multi_filtered_result_page_impl(
+        &profile.result_id,
+        &blank_filter,
+        0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(blank_page.total_rows, 2);
+
+    // 3. Filtering nulls_only: true
+    let null_filter = vec![tat_csv_analyser_lib::engine::ColumnFilterSpec {
+        col: "REMARK".to_string(),
+        val: String::new(),
+        nulls_only: true,
+        selected_values: vec![],
+    }];
+    let null_page = tat_csv_analyser_lib::engine::get_multi_filtered_result_page_impl(
+        &profile.result_id,
+        &null_filter,
+        0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(null_page.total_rows, 2);
+
+    // 4. Cascading distinct values for PRODUCT when FAB = FAB1, capped to limit = 2
+    let fab1_only = vec![tat_csv_analyser_lib::engine::ColumnFilterSpec {
+        col: "FAB".to_string(),
+        val: String::new(),
+        nulls_only: false,
+        selected_values: vec!["FAB1".to_string()],
+    }];
+    let distinct = tat_csv_analyser_lib::engine::get_column_distinct_values_impl(
+        &profile.result_id,
+        "PRODUCT",
+        &fab1_only,
+        None,
+        2,
+    )
+    .unwrap();
+    assert_eq!(distinct.total_distinct, 3);
+    assert!(distinct.truncated);
+    assert_eq!(distinct.values.len(), 2);
+}
+

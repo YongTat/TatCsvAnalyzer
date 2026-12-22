@@ -548,6 +548,44 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     });
   };
 
+  const matchedOracleHints = useMemo(() => {
+    const cleaned = stripSqlStringsAndComments(value);
+    if (!cleaned.trim()) return [];
+    return ORACLE_HINTS.filter((h) => h.detect.test(cleaned));
+  }, [value]);
+
+  const firstReplaceableHint = useMemo(
+    () => matchedOracleHints.find((h) => h.replaceRegex && h.replaceWith) ?? null,
+    [matchedOracleHints]
+  );
+
+  const applyOracleHint = (hint: OracleSqlHint) => {
+    if (!hint.replaceRegex || !hint.replaceWith) return;
+    const el = internalRef.current;
+    const prevCaret = el?.selectionStart ?? caret;
+    const beforeReplaced = replaceOutsideSqlStrings(
+      value.slice(0, prevCaret),
+      hint.replaceRegex,
+      hint.replaceWith
+    );
+    const next = replaceOutsideSqlStrings(
+      value,
+      hint.replaceRegex,
+      hint.replaceWith
+    );
+    const nextCaret = beforeReplaced.length;
+    onChange(next);
+    setCaret(nextCaret);
+    setOpen(false);
+    setManualOpen(false);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
@@ -599,6 +637,11 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
         setManualOpen(false);
         return;
       }
+    } else if (e.key === "Tab" && !e.shiftKey && firstReplaceableHint) {
+      e.preventDefault();
+      e.stopPropagation();
+      applyOracleHint(firstReplaceableHint);
+      return;
     }
   };
 
@@ -608,12 +651,6 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
     FN: "#f59e0b",
     KW: "#a78bfa",
   };
-
-  const matchedOracleHints = useMemo(() => {
-    const cleaned = stripSqlStringsAndComments(value);
-    if (!cleaned.trim()) return [];
-    return ORACLE_HINTS.filter((h) => h.detect.test(cleaned));
-  }, [value]);
 
   return (
     <div>
@@ -789,55 +826,51 @@ export const SqlAutocompleteTextarea: React.FC<SqlAutocompleteTextareaProps> = (
           }}
         >
           <div style={{ fontWeight: 600, color: "#fbbf24" }}>
-            Did you mean? (Polars SQL equivalents for Oracle syntax)
+            Did you mean? (Polars SQL equivalents for Oracle syntax
+            {firstReplaceableHint ? " — press Tab to replace" : ""})
           </div>
           <div className="row-flex" style={{ flexWrap: "wrap", gap: 6 }}>
-            {matchedOracleHints.map((h) => (
-              <span
-                key={h.id}
-                className="row-flex"
-                style={{
-                  gap: 6,
-                  padding: "3px 8px",
-                  borderRadius: 6,
-                  background: "rgba(15, 23, 42, 0.65)",
-                  border: "1px solid rgba(245, 158, 11, 0.28)",
-                }}
-              >
-                <span className="mono" style={{ color: "#fda4af" }}>
-                  {h.oracle}
+            {matchedOracleHints.map((h) => {
+              const isTabTarget = firstReplaceableHint?.id === h.id;
+              return (
+                <span
+                  key={h.id}
+                  className="row-flex"
+                  style={{
+                    gap: 6,
+                    padding: "3px 8px",
+                    borderRadius: 6,
+                    background: "rgba(15, 23, 42, 0.65)",
+                    border: "1px solid rgba(245, 158, 11, 0.28)",
+                  }}
+                >
+                  <span className="mono" style={{ color: "#fda4af" }}>
+                    {h.oracle}
+                  </span>
+                  <span className="muted">→</span>
+                  <span className="mono" style={{ color: "#4ade80" }}>
+                    {h.polars}
+                  </span>
+                  {h.replaceRegex && h.replaceWith && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{
+                        padding: "1px 7px",
+                        fontSize: 10.5,
+                        height: 20,
+                        borderColor: "rgba(56, 189, 248, 0.45)",
+                        color: "#38bdf8",
+                      }}
+                      onClick={() => applyOracleHint(h)}
+                      title={`Replace ${h.oracle} with ${h.polars}${isTabTarget ? " (or press Tab)" : ""}`}
+                    >
+                      {isTabTarget ? "Replace (Tab)" : "Replace"}
+                    </button>
+                  )}
                 </span>
-                <span className="muted">→</span>
-                <span className="mono" style={{ color: "#4ade80" }}>
-                  {h.polars}
-                </span>
-                {h.replaceRegex && h.replaceWith && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{
-                      padding: "1px 7px",
-                      fontSize: 10.5,
-                      height: 20,
-                      borderColor: "rgba(56, 189, 248, 0.45)",
-                      color: "#38bdf8",
-                    }}
-                    onClick={() => {
-                      onChange(
-                        replaceOutsideSqlStrings(
-                          value,
-                          h.replaceRegex!,
-                          h.replaceWith!
-                        )
-                      );
-                    }}
-                    title={`Replace ${h.oracle} with ${h.polars}`}
-                  >
-                    Replace
-                  </button>
-                )}
-              </span>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

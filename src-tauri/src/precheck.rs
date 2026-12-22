@@ -48,7 +48,7 @@ fn scan_csv_lazy(path: &Path) -> Result<LazyFrame, String> {
     LazyCsvReader::new(path)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed to scan CSV {}: {}", path.display(), e))
 }

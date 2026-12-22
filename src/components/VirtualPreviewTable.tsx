@@ -16,6 +16,14 @@ export interface TableColumnFilter {
   col: string;
   val: string;
   nullsOnly: boolean;
+  selectedValues?: string[];
+}
+
+export interface ColumnDistinctValuesResponse {
+  column: string;
+  total_distinct: number;
+  truncated: boolean;
+  values: Array<{ value: string; count: number }>;
 }
 
 interface VirtualPreviewTableProps {
@@ -23,9 +31,14 @@ interface VirtualPreviewTableProps {
   loading: boolean;
   onPageChange: (nextOffset: number) => void;
   onLimitChange: (nextLimit: number) => void;
-  activeFilter?: TableColumnFilter | null;
+  activeFilters?: TableColumnFilter[];
   unfilteredTotalRows?: number;
-  onFilterChange?: (next: TableColumnFilter) => void;
+  onFiltersChange?: (next: TableColumnFilter[]) => void;
+  onFetchDistinctValues?: (
+    colName: string,
+    otherFilters: TableColumnFilter[],
+    search: string
+  ) => Promise<ColumnDistinctValuesResponse>;
 }
 
 const MIN_COL_WIDTH = 64;
@@ -47,14 +60,24 @@ function computeAutoWidths(columns: string[], rows: string[][]): number[] {
   });
 }
 
+function isFilterActive(f: TableColumnFilter): boolean {
+  return Boolean(
+    f.col.trim() &&
+      (f.nullsOnly ||
+        f.val.trim() ||
+        (f.selectedValues && f.selectedValues.length > 0))
+  );
+}
+
 export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   page,
   loading,
   onPageChange,
   onLimitChange,
-  activeFilter = null,
+  activeFilters = [],
   unfilteredTotalRows,
-  onFilterChange,
+  onFiltersChange,
+  onFetchDistinctValues,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -87,6 +110,18 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   } | null>(null);
   const [draftVal, setDraftVal] = useState<string>("");
   const [draftNullsOnly, setDraftNullsOnly] = useState<boolean>(false);
+  const [draftSelected, setDraftSelected] = useState<string[]>([]);
+
+  // Lazy distinct values checklist state
+  const [distinctData, setDistinctData] =
+    useState<ColumnDistinctValuesResponse | null>(null);
+  const [distinctLoading, setDistinctLoading] = useState<boolean>(false);
+  const [distinctError, setDistinctError] = useState<string | null>(null);
+
+  const effectiveFilters = useMemo(
+    () => activeFilters.filter(isFilterActive),
+    [activeFilters]
+  );
 
   // Reset manual column widths & order when switching to a table with different columns
   useEffect(() => {
@@ -128,6 +163,43 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [filterPopover]);
+
+  // Lazily fetch distinct values for the open filter popover (cascading from other active filters)
+  useEffect(() => {
+    if (!filterPopover || !onFetchDistinctValues) return;
+    let cancelled = false;
+    const colLower = filterPopover.colName.toLowerCase();
+    const otherFilters = effectiveFilters.filter(
+      (f) => f.col.trim().toLowerCase() !== colLower
+    );
+
+    const timer = window.setTimeout(() => {
+      setDistinctLoading(true);
+      setDistinctError(null);
+      onFetchDistinctValues(filterPopover.colName, otherFilters, draftVal)
+        .then((res) => {
+          if (!cancelled) {
+            setDistinctData(res);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setDistinctError(String(err));
+            setDistinctData(null);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setDistinctLoading(false);
+          }
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [filterPopover, draftVal, effectiveFilters, onFetchDistinctValues]);
 
   const effectiveOrder = useMemo(() => {
     if (colOrder.length === columns.length) return colOrder;
@@ -296,41 +368,81 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   const openColumnFilter = (colName: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const popoverWidth = 264;
+    const popoverWidth = 296;
+    const popoverEstHeight = onFetchDistinctValues ? 360 : 180;
     const left = Math.max(
       12,
       Math.min(rect.left, window.innerWidth - popoverWidth - 12)
     );
-    const top = Math.min(rect.bottom + 6, window.innerHeight - 180);
+    const top = Math.max(
+      12,
+      Math.min(rect.bottom + 6, window.innerHeight - popoverEstHeight - 12)
+    );
 
-    if (activeFilter && activeFilter.col === colName) {
-      setDraftVal(activeFilter.val);
-      setDraftNullsOnly(activeFilter.nullsOnly);
+    const existing = effectiveFilters.find(
+      (f) => f.col.toLowerCase() === colName.toLowerCase()
+    );
+    if (existing) {
+      setDraftVal(existing.val);
+      setDraftNullsOnly(existing.nullsOnly);
+      setDraftSelected(existing.selectedValues ? [...existing.selectedValues] : []);
     } else {
       setDraftVal("");
       setDraftNullsOnly(false);
+      setDraftSelected([]);
     }
+    setDistinctData(null);
+    setDistinctError(null);
     setFilterPopover({ colName, top, left });
   };
 
-  const applyHeaderFilter = () => {
-    if (!filterPopover || !onFilterChange) return;
-    if (!draftNullsOnly && !draftVal.trim()) {
-      onFilterChange({ col: "", val: "", nullsOnly: false });
+  const upsertColumnFilter = (nextEntry: TableColumnFilter | null, colName: string) => {
+    if (!onFiltersChange) return;
+    const colLower = colName.toLowerCase();
+    const rest = effectiveFilters.filter((f) => f.col.toLowerCase() !== colLower);
+    if (nextEntry && isFilterActive(nextEntry)) {
+      onFiltersChange([...rest, nextEntry]);
     } else {
-      onFilterChange({
-        col: filterPopover.colName,
-        val: draftNullsOnly ? "" : draftVal,
-        nullsOnly: draftNullsOnly,
-      });
+      onFiltersChange(rest);
+    }
+  };
+
+  const applyHeaderFilter = () => {
+    if (!filterPopover || !onFiltersChange) return;
+    const colName = filterPopover.colName;
+    if (draftNullsOnly) {
+      upsertColumnFilter(
+        { col: colName, val: "", nullsOnly: true, selectedValues: [] },
+        colName
+      );
+    } else if (draftSelected.length > 0) {
+      upsertColumnFilter(
+        { col: colName, val: "", nullsOnly: false, selectedValues: draftSelected },
+        colName
+      );
+    } else if (draftVal.trim()) {
+      upsertColumnFilter(
+        { col: colName, val: draftVal.trim(), nullsOnly: false, selectedValues: [] },
+        colName
+      );
+    } else {
+      upsertColumnFilter(null, colName);
     }
     setFilterPopover(null);
   };
 
-  const clearHeaderFilter = () => {
-    if (!onFilterChange) return;
-    onFilterChange({ col: "", val: "", nullsOnly: false });
+  const clearHeaderFilter = (colName?: string) => {
+    if (!onFiltersChange) return;
+    const target = colName ?? filterPopover?.colName;
+    if (!target) return;
+    upsertColumnFilter(null, target);
     setFilterPopover(null);
+  };
+
+  const toggleDistinctValue = (val: string) => {
+    setDraftSelected((prev) =>
+      prev.includes(val) ? prev.filter((v) => v !== val) : [...prev, val]
+    );
   };
 
   if (!page) {
@@ -346,11 +458,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
   const canPrev = page.offset > 0 && !loading;
   const canNext = page.offset + page.limit < page.total_rows && !loading;
   const hasCustomWidths = Object.keys(customWidths).length > 0;
-  const hasActiveFilter = Boolean(
-    activeFilter &&
-      activeFilter.col &&
-      (activeFilter.nullsOnly || activeFilter.val.trim())
-  );
+  const hasAnyFilter = effectiveFilters.length > 0;
 
   return (
     <div>
@@ -363,48 +471,62 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
           gap: 8,
         }}
       >
-        <div className="row-flex" style={{ gap: 10, flexWrap: "wrap" }}>
+        <div className="row-flex" style={{ gap: 8, flexWrap: "wrap" }}>
           <div className="muted" style={{ fontSize: 12 }}>
             Showing <strong>{startRow.toLocaleString()}</strong>–
             <strong>{endRow.toLocaleString()}</strong> of{" "}
-            <strong>{page.total_rows.toLocaleString()}</strong> rows (
-            {columns.length} columns)
+            <strong>{page.total_rows.toLocaleString()}</strong> rows
+            {hasAnyFilter && typeof unfilteredTotalRows === "number" && (
+              <span> (of {unfilteredTotalRows.toLocaleString()})</span>
+            )}{" "}
+            ({columns.length} columns)
           </div>
 
-          {hasActiveFilter && activeFilter && (
-            <span
-              className="badge badge-warn row-flex"
-              style={{ gap: 6, fontSize: 11 }}
+          {effectiveFilters.map((f) => {
+            const label = f.nullsOnly
+              ? "is null/blank"
+              : f.selectedValues && f.selectedValues.length > 0
+                ? `${f.selectedValues.length} selected`
+                : `contains "${f.val}"`;
+            return (
+              <span
+                key={f.col}
+                className="badge badge-warn row-flex"
+                style={{ gap: 5, fontSize: 11 }}
+              >
+                <Filter size={11} />
+                <span className="mono">{f.col}</span>
+                <span>{label}</span>
+                {onFiltersChange && (
+                  <button
+                    type="button"
+                    onClick={() => clearHeaderFilter(f.col)}
+                    title={`Clear filter on ${f.col}`}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "inherit",
+                      cursor: "pointer",
+                      padding: 0,
+                      display: "inline-flex",
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </span>
+            );
+          })}
+
+          {effectiveFilters.length >= 2 && onFiltersChange && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ fontSize: 11, padding: "2px 8px" }}
+              onClick={() => onFiltersChange([])}
             >
-              <Filter size={11} />
-              <span className="mono">{activeFilter.col}</span>
-              {activeFilter.nullsOnly
-                ? "is null/blank"
-                : `contains "${activeFilter.val}"`}
-              {typeof unfilteredTotalRows === "number" && (
-                <span>
-                  ({page.total_rows.toLocaleString()} /{" "}
-                  {unfilteredTotalRows.toLocaleString()})
-                </span>
-              )}
-              {onFilterChange && (
-                <button
-                  type="button"
-                  onClick={clearHeaderFilter}
-                  title="Clear filter"
-                  style={{
-                    background: "none",
-                    border: "none",
-                    color: "inherit",
-                    cursor: "pointer",
-                    padding: 0,
-                    display: "inline-flex",
-                  }}
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </span>
+              Clear All
+            </button>
           )}
 
           {copiedCell ? (
@@ -416,11 +538,13 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
               Copied: <span className="mono">{copiedCell.preview}</span>
             </span>
           ) : (
-            <span className="muted" style={{ fontSize: 11 }}>
-              Drag headers to reorder · Click{" "}
-              {onFilterChange ? "funnel to filter · " : ""}cell to copy ·
-              Shift+Scroll horizontal
-            </span>
+            !hasAnyFilter && (
+              <span className="muted" style={{ fontSize: 11 }}>
+                Drag headers to reorder · Click{" "}
+                {onFiltersChange ? "funnel to filter · " : ""}cell to copy ·
+                Shift+Scroll horizontal
+              </span>
+            )
           )}
         </div>
 
@@ -511,8 +635,9 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                 const hdrKey = `hdr:${origIdx}`;
                 const isCopied = copiedCell?.key === hdrKey;
                 const isFlashed = flashedColIdx === origIdx;
-                const isFilteredCol =
-                  hasActiveFilter && activeFilter?.col === colName;
+                const isFilteredCol = effectiveFilters.some(
+                  (f) => f.col.toLowerCase() === colName.toLowerCase()
+                );
                 const isDragging = dragColIdx === origIdx;
                 const isDropTarget =
                   dropTargetIdx === origIdx &&
@@ -585,7 +710,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
                       {colName}
                     </span>
 
-                    {onFilterChange && (
+                    {onFiltersChange && (
                       <button
                         type="button"
                         draggable={false}
@@ -702,15 +827,15 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
         </div>
       </div>
 
-      {/* Floating In-Header Column Filter Popover */}
-      {filterPopover && onFilterChange && (
+      {/* Floating In-Header Column Filter Popover with Distinct Values Checklist */}
+      {filterPopover && onFiltersChange && (
         <div
           ref={popoverRef}
           style={{
             position: "fixed",
             top: filterPopover.top,
             left: filterPopover.left,
-            width: 264,
+            width: 296,
             zIndex: 2000,
             background: "#0f172a",
             border: "1px solid var(--accent)",
@@ -761,7 +886,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             ref={filterInputRef}
             className="input mono"
             style={{ width: "100%", marginBottom: 8, fontSize: 12 }}
-            placeholder="Contains text (case-insensitive)…"
+            placeholder="Contains text / search values…"
             value={draftVal}
             disabled={draftNullsOnly}
             onChange={(e) => setDraftVal(e.target.value)}
@@ -775,7 +900,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
 
           <label
             className="row-flex"
-            style={{ fontSize: 12, cursor: "pointer", gap: 6, marginBottom: 10 }}
+            style={{ fontSize: 12, cursor: "pointer", gap: 6, marginBottom: 8 }}
           >
             <input
               type="checkbox"
@@ -785,6 +910,170 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             Null / Blank only
           </label>
 
+          {onFetchDistinctValues && !draftNullsOnly && (
+            <div
+              style={{
+                marginBottom: 10,
+                border: "1px solid var(--border-subtle)",
+                borderRadius: 6,
+                background: "rgba(15, 23, 42, 0.55)",
+                padding: 6,
+              }}
+            >
+              <div
+                className="row-flex"
+                style={{
+                  justifyContent: "space-between",
+                  marginBottom: 4,
+                  fontSize: 11,
+                }}
+              >
+                <span className="muted">
+                  {distinctData
+                    ? `Distinct values (${distinctData.total_distinct.toLocaleString()})`
+                    : "Distinct values"}
+                  {draftSelected.length > 0 && ` · ${draftSelected.length} checked`}
+                </span>
+                <div className="row-flex" style={{ gap: 6 }}>
+                  {distinctData && distinctData.values.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const shown = distinctData.values.map((v) => v.value);
+                        setDraftSelected((prev) =>
+                          Array.from(new Set([...prev, ...shown]))
+                        );
+                      }}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "#38bdf8",
+                        cursor: "pointer",
+                        fontSize: 11,
+                        padding: 0,
+                      }}
+                    >
+                      Select shown
+                    </button>
+                  )}
+                  {draftSelected.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDraftSelected([])}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "var(--text-muted)",
+                        cursor: "pointer",
+                        fontSize: 11,
+                        padding: 0,
+                      }}
+                    >
+                      None
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {distinctLoading ? (
+                <div
+                  className="muted"
+                  style={{ fontSize: 11, padding: "10px 4px", textAlign: "center" }}
+                >
+                  Loading distinct values…
+                </div>
+              ) : distinctError ? (
+                <div style={{ fontSize: 11, color: "#fda4af", padding: 4 }}>
+                  {distinctError}
+                </div>
+              ) : distinctData && distinctData.values.length === 0 ? (
+                <div
+                  className="muted"
+                  style={{ fontSize: 11, padding: "10px 4px", textAlign: "center" }}
+                >
+                  No matching values
+                </div>
+              ) : (
+                <div
+                  style={{
+                    maxHeight: 168,
+                    overflowY: "auto",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                  }}
+                >
+                  {distinctData?.values.map((entry) => {
+                    const checked = draftSelected.includes(entry.value);
+                    const displayLabel =
+                      entry.value === "" ? "(blank)" : entry.value;
+                    return (
+                      <label
+                        key={entry.value === "" ? "__BLANK__" : entry.value}
+                        className="row-flex"
+                        style={{
+                          justifyContent: "space-between",
+                          gap: 6,
+                          fontSize: 11.5,
+                          padding: "3px 4px",
+                          borderRadius: 4,
+                          cursor: "pointer",
+                          background: checked
+                            ? "rgba(56, 189, 248, 0.16)"
+                            : "transparent",
+                        }}
+                      >
+                        <span
+                          className="row-flex"
+                          style={{ gap: 6, minWidth: 0, flex: 1 }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleDistinctValue(entry.value)}
+                          />
+                          <span
+                            className={`mono ${entry.value === "" ? "muted" : ""}`}
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={displayLabel}
+                          >
+                            {displayLabel}
+                          </span>
+                        </span>
+                        <span
+                          className="muted mono"
+                          style={{ fontSize: 10.5, flexShrink: 0 }}
+                        >
+                          {entry.count.toLocaleString()}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {distinctData?.truncated && (
+                <div
+                  className="muted"
+                  style={{
+                    fontSize: 10.5,
+                    marginTop: 4,
+                    borderTop: "1px solid var(--border-subtle)",
+                    paddingTop: 4,
+                  }}
+                >
+                  Showing top {distinctData.values.length.toLocaleString()} of{" "}
+                  {distinctData.total_distinct.toLocaleString()} distinct values —
+                  type above to search
+                </div>
+              )}
+            </div>
+          )}
+
           <div
             className="row-flex"
             style={{ justifyContent: "space-between", gap: 6 }}
@@ -792,7 +1081,7 @@ export const VirtualPreviewTable: React.FC<VirtualPreviewTableProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={clearHeaderFilter}
+              onClick={() => clearHeaderFilter(filterPopover.colName)}
             >
               Clear
             </button>

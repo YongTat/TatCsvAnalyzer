@@ -11,13 +11,15 @@ use config::{
 use engine::{
     cache_csv_to_parquet_impl, check_csv_duplicates_impl, cleanup_old_cache_files_impl,
     compare_two_csvs_impl, compare_two_folders_impl, concat_matching_csvs_impl,
-    execute_join_pipeline_with_folder_impl, export_result_impl, get_filtered_result_page_impl,
+    execute_join_pipeline_with_folder_impl, export_result_impl, get_column_distinct_values_impl,
+    get_filtered_result_page_impl, get_multi_filtered_result_page_impl,
     get_result_chart_data_impl, get_result_multi_pivot_data_impl, get_result_page_impl,
     get_result_pivot_data_impl, inspect_excel_sheet_impl, inspect_single_csv_impl,
     list_excel_sheets_impl, run_explorer_sql_with_extra_tables_impl, ChartSeriesPayload,
-    ConcatCsvResultPayload, CsvDiffPayload, DuplicateCheckPayload, ExtraSqlTable,
-    FolderDiffPayload, MultiPivotPayload, PipelineRunSummary, PivotDataPayload, PivotQueryRequest,
-    PreviewPage, SingleCsvProfilePayload, SqlQueryResultPayload,
+    ColumnDistinctValuesPayload, ColumnFilterSpec, ConcatCsvResultPayload, CsvDiffPayload,
+    DuplicateCheckPayload, ExtraSqlTable, FolderDiffPayload, MultiPivotPayload,
+    PipelineRunSummary, PivotDataPayload, PivotQueryRequest, PreviewPage,
+    SingleCsvProfilePayload, SqlQueryResultPayload,
 };
 use precheck::{run_precheck_with_folder_impl, PrecheckReport};
 use sql_converter::{
@@ -330,18 +332,45 @@ async fn get_filtered_result_page(
     result_id: String,
     filter_column: Option<String>,
     filter_value: Option<String>,
-    nulls_only: bool,
+    nulls_only: Option<bool>,
+    filters: Option<Vec<ColumnFilterSpec>>,
     offset: usize,
     limit: usize,
 ) -> Result<PreviewPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        get_filtered_result_page_impl(
+        if let Some(list) = filters {
+            get_multi_filtered_result_page_impl(&result_id, &list, offset, limit)
+        } else {
+            get_filtered_result_page_impl(
+                &result_id,
+                filter_column.as_deref(),
+                filter_value.as_deref(),
+                nulls_only.unwrap_or(false),
+                offset,
+                limit,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("Worker task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn get_column_distinct_values(
+    result_id: String,
+    column: String,
+    other_filters: Option<Vec<ColumnFilterSpec>>,
+    search: Option<String>,
+    limit: Option<usize>,
+) -> Result<ColumnDistinctValuesPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let others = other_filters.unwrap_or_default();
+        get_column_distinct_values_impl(
             &result_id,
-            filter_column.as_deref(),
-            filter_value.as_deref(),
-            nulls_only,
-            offset,
-            limit,
+            &column,
+            &others,
+            search.as_deref(),
+            limit.unwrap_or(200),
         )
     })
     .await
@@ -518,6 +547,7 @@ pub fn run() {
             execute_join_pipeline,
             get_result_page,
             get_filtered_result_page,
+            get_column_distinct_values,
             get_result_chart_data,
             get_result_pivot_data,
             get_result_multi_pivot_data,

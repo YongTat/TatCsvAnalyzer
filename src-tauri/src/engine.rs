@@ -94,7 +94,7 @@ pub fn cache_csv_to_parquet_impl(csv_path: &str, cache_key: &str) -> Result<Stri
     let mut df = LazyCsvReader::new(src)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed to scan CSV {}: {}", csv_path, e))?
         .collect()
@@ -170,7 +170,7 @@ fn load_endpoint_lazy(
         LazyCsvReader::new(&csv_path)
             .with_has_header(true)
             .with_encoding(CsvEncoding::LossyUtf8)
-            .with_infer_schema_length(Some(1000))
+            .with_infer_schema_length(None)
             .finish()
             .map_err(|e| format!("Failed to scan CSV '{}': {}", csv_path, e))
     }
@@ -1620,7 +1620,7 @@ pub fn inspect_single_csv_impl(csv_path: &str) -> Result<SingleCsvProfilePayload
     let mut df = LazyCsvReader::new(src)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed to scan CSV '{}': {}", csv_path, e))?
         .collect()
@@ -1993,6 +1993,271 @@ pub fn get_filtered_result_page_impl(
         limit: safe_limit,
         columns,
         rows,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnFilterSpec {
+    pub col: String,
+    #[serde(default)]
+    pub val: String,
+    #[serde(default)]
+    pub nulls_only: bool,
+    #[serde(default)]
+    pub selected_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistinctValueEntry {
+    pub value: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnDistinctValuesPayload {
+    pub column: String,
+    pub total_distinct: usize,
+    pub truncated: bool,
+    pub values: Vec<DistinctValueEntry>,
+}
+
+fn null_or_blank_expr(col_name: &str) -> Expr {
+    col(col_name).is_null().or(col(col_name)
+        .cast(DataType::String)
+        .str()
+        .strip_chars(lit(" \t\r\n"))
+        .eq(lit("")))
+}
+
+fn apply_column_filters(
+    mut lf: LazyFrame,
+    available_cols: &[String],
+    filters: &[ColumnFilterSpec],
+) -> Result<LazyFrame, String> {
+    for f in filters {
+        let fcol = f.col.trim();
+        let fval = f.val.trim();
+        let has_selected = !f.selected_values.is_empty();
+        if fcol.is_empty() || (!f.nulls_only && fval.is_empty() && !has_selected) {
+            continue;
+        }
+        let resolved_col = resolve_column_name(available_cols, fcol, "preview filter")?;
+        if f.nulls_only {
+            lf = lf.filter(null_or_blank_expr(&resolved_col));
+        } else if has_selected {
+            let include_blank = f.selected_values.iter().any(|v| v.is_empty());
+            let non_empty: Vec<String> = f
+                .selected_values
+                .iter()
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .collect();
+            let pred = match (include_blank, !non_empty.is_empty()) {
+                (true, true) => {
+                    let s = Series::new("__vals".into(), non_empty);
+                    null_or_blank_expr(&resolved_col)
+                        .or(col(&resolved_col).cast(DataType::String).is_in(lit(s)))
+                }
+                (true, false) => null_or_blank_expr(&resolved_col),
+                (false, true) => {
+                    let s = Series::new("__vals".into(), non_empty);
+                    col(&resolved_col).cast(DataType::String).is_in(lit(s))
+                }
+                (false, false) => continue,
+            };
+            lf = lf.filter(pred);
+        } else {
+            let needle = fval.to_lowercase();
+            lf = lf.filter(
+                col(&resolved_col)
+                    .cast(DataType::String)
+                    .fill_null(lit(""))
+                    .str()
+                    .to_lowercase()
+                    .str()
+                    .contains_literal(lit(needle)),
+            );
+        }
+    }
+    Ok(lf)
+}
+
+/// Paginated preview with zero or more simultaneous column filters (AND logic).
+pub fn get_multi_filtered_result_page_impl(
+    result_id: &str,
+    filters: &[ColumnFilterSpec],
+    offset: usize,
+    limit: usize,
+) -> Result<PreviewPage, String> {
+    let any_active = filters.iter().any(|f| {
+        !f.col.trim().is_empty()
+            && (f.nulls_only || !f.val.trim().is_empty() || !f.selected_values.is_empty())
+    });
+    if !any_active {
+        return get_result_page_impl(result_id, offset, limit);
+    }
+
+    let path = lookup_result_path(result_id)?;
+    let safe_limit = limit.clamp(1, 5000);
+
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?;
+    let schema = lf
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema for '{}': {}", result_id, e))?;
+    let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+
+    let filtered_lf = apply_column_filters(lf, &available_cols, filters)?;
+
+    let count_df = filtered_lf
+        .clone()
+        .select([len().alias("__total")])
+        .collect()
+        .map_err(|e| format!("Failed counting filtered rows: {}", e))?;
+    let total_rows = count_df
+        .column("__total")
+        .ok()
+        .and_then(|c| c.get(0).ok())
+        .and_then(|v| match v {
+            AnyValue::UInt32(n) => Some(n as usize),
+            AnyValue::UInt64(n) => Some(n as usize),
+            AnyValue::Int64(n) => Some(n as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let page_df = filtered_lf
+        .slice(offset as i64, safe_limit as u32)
+        .collect()
+        .map_err(|e| format!("Failed slicing filtered page: {}", e))?;
+
+    let columns: Vec<String> = page_df
+        .get_column_names()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut rows = Vec::with_capacity(page_df.height());
+    for row_idx in 0..page_df.height() {
+        let mut row = Vec::with_capacity(columns.len());
+        for col_series in page_df.get_columns() {
+            let val = col_series
+                .get(row_idx)
+                .map(|v| match v {
+                    AnyValue::Null => "".to_string(),
+                    AnyValue::String(s) => s.to_string(),
+                    AnyValue::StringOwned(s) => s.to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            row.push(val);
+        }
+        rows.push(row);
+    }
+
+    Ok(PreviewPage {
+        total_rows,
+        offset,
+        limit: safe_limit,
+        columns,
+        rows,
+    })
+}
+
+/// Lazily returns distinct values (with row counts) for a single column,
+/// cascading from any filters currently active on other columns.
+pub fn get_column_distinct_values_impl(
+    result_id: &str,
+    column: &str,
+    other_filters: &[ColumnFilterSpec],
+    search: Option<&str>,
+    limit: usize,
+) -> Result<ColumnDistinctValuesPayload, String> {
+    let path = lookup_result_path(result_id)?;
+    let safe_limit = limit.clamp(1, 500);
+
+    let mut lf = LazyFrame::scan_parquet(&path, ScanArgsParquet::default())
+        .map_err(|e| format!("Failed scanning result '{}': {}", result_id, e))?;
+    let schema = lf
+        .collect_schema()
+        .map_err(|e| format!("Failed reading schema for '{}': {}", result_id, e))?;
+    let available_cols: Vec<String> = schema.iter_names().map(|s| s.to_string()).collect();
+    let resolved_col = resolve_column_name(&available_cols, column, "distinct values")?;
+    let resolved_lower = resolved_col.to_lowercase();
+
+    let cascading: Vec<ColumnFilterSpec> = other_filters
+        .iter()
+        .filter(|f| f.col.trim().to_lowercase() != resolved_lower)
+        .cloned()
+        .collect();
+    let filtered_lf = apply_column_filters(lf, &available_cols, &cascading)?;
+
+    let mut val_lf = filtered_lf.select([col(&resolved_col)
+        .cast(DataType::String)
+        .fill_null(lit(""))
+        .alias("__val")]);
+
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = q.to_lowercase();
+        val_lf = val_lf.filter(
+            col("__val")
+                .str()
+                .to_lowercase()
+                .str()
+                .contains_literal(lit(needle)),
+        );
+    }
+
+    let grouped_df = val_lf
+        .group_by([col("__val")])
+        .agg([len().alias("__cnt")])
+        .sort(
+            ["__cnt", "__val"],
+            SortMultipleOptions::default().with_order_descending_multi([true, false]),
+        )
+        .collect()
+        .map_err(|e| format!("Failed computing distinct values for '{}': {}", resolved_col, e))?;
+
+    let total_distinct = grouped_df.height();
+    let truncated = total_distinct > safe_limit;
+    let take_n = total_distinct.min(safe_limit);
+
+    let val_col = grouped_df
+        .column("__val")
+        .map_err(|e| format!("Missing value column in distinct result: {}", e))?;
+    let cnt_col = grouped_df
+        .column("__cnt")
+        .map_err(|e| format!("Missing count column in distinct result: {}", e))?;
+
+    let mut values = Vec::with_capacity(take_n);
+    for i in 0..take_n {
+        let value = val_col
+            .get(i)
+            .map(|v| match v {
+                AnyValue::Null => "".to_string(),
+                AnyValue::String(s) => s.to_string(),
+                AnyValue::StringOwned(s) => s.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        let count = cnt_col
+            .get(i)
+            .ok()
+            .and_then(|v| match v {
+                AnyValue::UInt32(n) => Some(n as usize),
+                AnyValue::UInt64(n) => Some(n as usize),
+                AnyValue::Int64(n) => Some(n as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        values.push(DistinctValueEntry { value, count });
+    }
+
+    Ok(ColumnDistinctValuesPayload {
+        column: resolved_col,
+        total_distinct,
+        truncated,
+        values,
     })
 }
 
@@ -2588,7 +2853,7 @@ pub fn run_explorer_sql_with_extra_tables_impl(
                     if let Ok(other_lf) = LazyCsvReader::new(&entry.path)
                         .with_has_header(true)
                         .with_encoding(CsvEncoding::LossyUtf8)
-                        .with_infer_schema_length(Some(1000))
+                        .with_infer_schema_length(None)
                         .finish()
                     {
                         register_schema_cols(
@@ -2745,7 +3010,7 @@ pub fn concat_matching_csvs_impl(
     let mut first_lf = LazyCsvReader::new(first_path)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed to scan CSV '{}': {}", first_name, e))?;
     let first_schema = first_lf
@@ -2779,7 +3044,7 @@ pub fn concat_matching_csvs_impl(
         let mut lf = LazyCsvReader::new(p)
             .with_has_header(true)
             .with_encoding(CsvEncoding::LossyUtf8)
-            .with_infer_schema_length(Some(1000))
+            .with_infer_schema_length(None)
             .finish()
             .map_err(|e| format!("Failed to scan CSV '{}': {}", fname, e))?;
         let schema = lf
@@ -3381,7 +3646,7 @@ pub fn compare_two_csvs_impl(
     let left_df = LazyCsvReader::new(l_src)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed scanning File A '{}': {}", left_file_name, e))?
         .collect()
@@ -3390,7 +3655,7 @@ pub fn compare_two_csvs_impl(
     let right_df = LazyCsvReader::new(r_src)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(1000))
+        .with_infer_schema_length(None)
         .finish()
         .map_err(|e| format!("Failed scanning File B '{}': {}", right_file_name, e))?
         .collect()
@@ -3835,7 +4100,7 @@ fn fast_csv_row_count(path: &Path) -> Option<usize> {
     let df = LazyCsvReader::new(path)
         .with_has_header(true)
         .with_encoding(CsvEncoding::LossyUtf8)
-        .with_infer_schema_length(Some(100))
+        .with_infer_schema_length(Some(0))
         .finish()
         .ok()?
         .select([len().alias("__cnt")])

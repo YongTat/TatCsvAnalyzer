@@ -21,6 +21,7 @@ import { ResultPivotView } from "../components/ResultPivotView";
 import { SearchableSelect } from "../components/SearchableSelect";
 import { SqlAutocompleteTextarea } from "../components/SqlAutocompleteTextarea";
 import {
+  ColumnDistinctValuesResponse,
   TableColumnFilter,
   VirtualPreviewTable,
 } from "../components/VirtualPreviewTable";
@@ -90,15 +91,11 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     "preview"
   );
 
-  // Filtered preview state
+  // Filtered preview state (supports multiple simultaneous column filters with AND logic)
   const [page, setPage] = useState<PreviewPage | null>(null);
   const [pageLoading, setPageLoading] = useState<boolean>(false);
   const [pageLimit, setPageLimit] = useState<number>(100);
-  const [appliedFilter, setAppliedFilter] = useState<TableColumnFilter>({
-    col: "",
-    val: "",
-    nullsOnly: false,
-  });
+  const [appliedFilters, setAppliedFilters] = useState<TableColumnFilter[]>([]);
 
   // Column profile filter state
   const [profileSearch, setProfileSearch] = useState<string>("");
@@ -138,15 +135,18 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       resultId: string,
       offset: number,
       limit: number,
-      flt: { col: string; val: string; nullsOnly: boolean }
+      flts: TableColumnFilter[]
     ) => {
       setPageLoading(true);
       try {
         const nextPage = await invoke<PreviewPage>("get_filtered_result_page", {
           resultId,
-          filterColumn: flt.col || null,
-          filterValue: flt.val || null,
-          nullsOnly: flt.nullsOnly,
+          filters: flts.map((f) => ({
+            col: f.col,
+            val: f.val,
+            nulls_only: f.nullsOnly,
+            selected_values: f.selectedValues ?? [],
+          })),
           offset,
           limit,
         });
@@ -176,8 +176,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
       setSqlResult(null);
       setSqlPage(null);
       setSqlError(null);
-      const emptyFilter = { col: "", val: "", nullsOnly: false };
-      setAppliedFilter(emptyFilter);
+      setAppliedFilters([]);
 
       try {
         let res: SingleCsvProfilePayload;
@@ -214,7 +213,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
         setPickerExpanded(false);
         onTitleChange?.(res.file_name);
         onProfileChange?.(res.result_id, res.columns);
-        await loadPage(res.result_id, 0, pageLimit, emptyFilter);
+        await loadPage(res.result_id, 0, pageLimit, []);
         return res;
       } catch (err) {
         setError(String(err));
@@ -237,11 +236,7 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     setPickerExpanded(false);
     setTableName(initialProfile.file_name.replace(/\.csv$/i, ""));
     onProfileChange?.(initialProfile.result_id, initialProfile.columns);
-    loadPage(initialProfile.result_id, 0, pageLimit, {
-      col: "",
-      val: "",
-      nullsOnly: false,
-    });
+    loadPage(initialProfile.result_id, 0, pageLimit, []);
   }, [initialProfile, loadPage, pageLimit, onProfileChange]);
 
   // Handle "Open in CSV Explorer" handoff from Pre-Analysis Check reports
@@ -317,22 +312,48 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
     }
   };
 
-  const handleFilterChange = async (nextFilter: TableColumnFilter) => {
+  const handleFiltersChange = async (nextFilters: TableColumnFilter[]) => {
     if (!profile) return;
-    setAppliedFilter(nextFilter);
-    await loadPage(profile.result_id, 0, pageLimit, nextFilter);
+    setAppliedFilters(nextFilters);
+    await loadPage(profile.result_id, 0, pageLimit, nextFilters);
   };
+
+  const fetchDistinctValues = useCallback(
+    async (
+      colName: string,
+      otherFilters: TableColumnFilter[],
+      search: string
+    ): Promise<ColumnDistinctValuesResponse> => {
+      if (!profile) {
+        return { column: colName, total_distinct: 0, truncated: false, values: [] };
+      }
+      return invoke<ColumnDistinctValuesResponse>("get_column_distinct_values", {
+        resultId: profile.result_id,
+        column: colName,
+        otherFilters: otherFilters.map((f) => ({
+          col: f.col,
+          val: f.val,
+          nulls_only: f.nullsOnly,
+          selected_values: f.selectedValues ?? [],
+        })),
+        search: search.trim() ? search.trim() : null,
+        limit: 200,
+      });
+    },
+    [profile]
+  );
 
   const handleJumpToNulls = async (colName: string) => {
     if (!profile) return;
-    const nextFilter: TableColumnFilter = {
-      col: colName,
-      val: "",
-      nullsOnly: true,
-    };
-    setAppliedFilter(nextFilter);
+    const colLower = colName.toLowerCase();
+    const rest = appliedFilters.filter((f) => f.col.toLowerCase() !== colLower);
+    const nextFilters: TableColumnFilter[] = [
+      ...rest,
+      { col: colName, val: "", nullsOnly: true, selectedValues: [] },
+    ];
+    setAppliedFilters(nextFilters);
     setSubTab("preview");
-    await loadPage(profile.result_id, 0, pageLimit, nextFilter);
+    await loadPage(profile.result_id, 0, pageLimit, nextFilters);
   };
 
   const toggleDupKeyCol = (colName: string) => {
@@ -827,20 +848,21 @@ export const CsvExplorer: React.FC<CsvExplorerProps> = ({
                 <VirtualPreviewTable
                   page={page}
                   loading={pageLoading}
-                  activeFilter={appliedFilter}
+                  activeFilters={appliedFilters}
                   unfilteredTotalRows={profile.row_count}
-                  onFilterChange={handleFilterChange}
+                  onFiltersChange={handleFiltersChange}
+                  onFetchDistinctValues={fetchDistinctValues}
                   onPageChange={(nextOffset) =>
                     loadPage(
                       profile.result_id,
                       nextOffset,
                       pageLimit,
-                      appliedFilter
+                      appliedFilters
                     )
                   }
                   onLimitChange={(nextLimit) => {
                     setPageLimit(nextLimit);
-                    loadPage(profile.result_id, 0, nextLimit, appliedFilter);
+                    loadPage(profile.result_id, 0, nextLimit, appliedFilters);
                   }}
                 />
               </div>
